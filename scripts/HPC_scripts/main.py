@@ -84,7 +84,16 @@ def run_engine_pipeline(subsets_dict, prot_with_lb, engine_name, bg_prot_overrid
     bg_source = bg_prot_override if bg_prot_override is not None else prot_with_lb
     bg_label = bg_label_override if bg_label_override is not None else engine_name
     bg_classes = (
-        analyze_background_ttest(bg_source, bg_label, OUT_DIR, HIGHLIGHT_GENES)
+        analyze_background_ttest(
+            bg_source,
+            bg_label,
+            OUT_DIR,
+            HIGHLIGHT_GENES,
+            fc_thresh=LOG2FC_CUTOFF,
+            p_thresh=P_CUTOFF,
+            min_pairs=LIMMA_MIN_OBS_PER_GROUP,
+            rscript_bin=RSCRIPT_BIN,
+        )
         if RUN_BACKGROUND_TTEST else {}
     )
     pdf_volcano = PdfPages(OUT_DIR / f"Volcano_{engine_name}.pdf") if RUN_VOLCANO else None

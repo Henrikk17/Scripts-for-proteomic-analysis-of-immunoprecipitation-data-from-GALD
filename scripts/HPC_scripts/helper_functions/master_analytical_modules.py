@@ -6,8 +6,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from joblib import Parallel, delayed
-from scipy.stats import binomtest, fisher_exact, ttest_1samp, ttest_ind
-from statsmodels.stats.multitest import multipletests
+from scipy.stats import binomtest, fisher_exact
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, balanced_accuracy_score
@@ -793,44 +792,133 @@ def analyze_rf(
 
 
 # ==========================================
-# 6. PAIRED LIVER VS. LB BACKGROUND TEST + DIRECT DiD
+# 6. PAIRED LIVER VS. LB BACKGROUND TEST (STEP 1 ONLY: TWO-SIDED MCNEMAR + PAIRED LIMMA)
 # ==========================================
+_PAIRED_LIMMA_R_SCRIPT = r"""
+args <- commandArgs(trailingOnly = TRUE)
+diff_path <- args[1]
+ave_path  <- args[2]
+out_path  <- args[3]
+
+suppressPackageStartupMessages(library(limma))
+
+diff_df <- read.delim(
+  diff_path, check.names = FALSE, row.names = 1,
+  stringsAsFactors = FALSE, quote = "", comment.char = ""
+)
+ave_df <- read.delim(
+  ave_path, check.names = FALSE,
+  stringsAsFactors = FALSE, quote = "", comment.char = ""
+)
+
+mat <- as.matrix(diff_df)
+storage.mode(mat) <- "double"
+ave_vec <- as.numeric(ave_df$AveInt[match(rownames(mat), ave_df$Gene)])
+
+design <- matrix(1, nrow = ncol(mat), ncol = 1)
+colnames(design) <- "Liver_vs_LB"
+
+fit <- lmFit(mat, design)
+use_trend  <- (nrow(mat) >= 10) && all(is.finite(ave_vec)) && (length(unique(ave_vec)) >= 3)
+use_robust <- requireNamespace("statmod", quietly = TRUE) && (nrow(mat) >= 10)
+if (use_trend) {
+  fit$Amean <- ave_vec
+}
+fit <- eBayes(fit, trend = use_trend, robust = use_robust)
+
+tt <- topTable(fit, coef = "Liver_vs_LB", number = Inf, sort.by = "none", adjust.method = "BH")
+out_df <- data.frame(
+  Gene    = rownames(tt),
+  Log2FC  = tt$logFC,
+  AveInt  = ave_vec[match(rownames(tt), rownames(mat))],
+  t_stat  = tt$t,
+  p_value = tt$P.Value,
+  FDR     = tt$adj.P.Val,
+  B_stat  = tt$B,
+  stringsAsFactors = FALSE
+)
+write.table(out_df, file = out_path, sep = "\t", quote = FALSE, row.names = FALSE)
+"""
+
+
+def _run_paired_limma_r(diff_mat, ave_int_series, gene_index, min_pairs=2, rscript_bin="Rscript"):
+    """
+    Run two-sided intercept-only paired limma on un-imputed within-subject
+    log2(Liver - LB) differences for proteins with >= min_pairs co-detected
+    pairs, using mean observed log2 intensity for eBayes trend moderation.
+    """
+    if diff_mat.shape[0] == 0 or diff_mat.shape[1] < min_pairs:
+        return pd.DataFrame()
+
+    if shutil.which(rscript_bin) is None:
+        raise FileNotFoundError(
+            f"'{rscript_bin}' not found in PATH. Load your HPC R module or set RSCRIPT_BIN in main.py."
+        )
+
+    n_valid = np.sum(~np.isnan(diff_mat), axis=1)
+    keep = n_valid >= min_pairs
+    if not np.any(keep):
+        return pd.DataFrame()
+
+    kept_genes = gene_index[keep]
+    diff_df = pd.DataFrame(
+        diff_mat[keep],
+        index=kept_genes,
+        columns=[f"Pair_{i + 1}" for i in range(diff_mat.shape[1])],
+    )
+    ave_df = pd.DataFrame({
+        "Gene": kept_genes,
+        "AveInt": ave_int_series.loc[kept_genes].values,
+    })
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        diff_path = tmp / "paired_diff.tsv"
+        ave_path = tmp / "ave_int.tsv"
+        out_path = tmp / "paired_limma_out.tsv"
+        script_path = tmp / "run_paired_limma.R"
+
+        diff_df.to_csv(diff_path, sep="\t", na_rep="NA", index_label="Gene")
+        ave_df.to_csv(ave_path, sep="\t", index=False)
+        script_path.write_text(_PAIRED_LIMMA_R_SCRIPT, encoding="utf-8")
+
+        proc = subprocess.run(
+            [rscript_bin, str(script_path), str(diff_path), str(ave_path), str(out_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Paired R limma failed (exit {proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+
+        res_df = pd.read_csv(out_path, sep="\t")
+
+    res_df = res_df.dropna(subset=["Log2FC", "p_value", "FDR"]).copy()
+    return res_df.set_index("Gene")
+
+
 def analyze_background_ttest(
     prot_with_lb,
     engine_name,
     out_dir,
     highlight_genes,
-    fc_thresh=0.5,
+    fc_thresh=1.0,
     p_thresh=0.05,
-    min_liver_frac=0.5,
+    min_pairs=2,
+    rscript_bin="Rscript",
 ):
     """
-    Paired LFQ evaluation of Liver Lysate (non-LB) vs. Lysate Buffer (LB)
-    separately within GALD and non-GALD subjects, plus direct
-    difference-in-differences (Delta_GALD > Delta_NonGALD):
-      - Pairing strictly uses preserved Subject_ID / Donor_ID metadata when
-        present, falling back to the l_num + 42 sample-number offset only with
-        an explicit warning.
-      - Tests:
-        1) Within-cohort presence/absence enrichment via exact one-sided
-           McNemar binomial test on discordant pairs:
-           binomtest(liver_only, liver_only + lb_only, 0.5, alternative='greater')
-           plus a zero-LB safeguard.
-        2) Within-cohort quantitative enrichment on co-detected pairs via
-           one-sided paired t-test with BH-FDR control.
-        3) Direct GALD > Non-GALD specificity via:
-           (a) Quantitative DiD: one-sided Welch's t-test on paired log2
-               differences (BH-FDR controlled).
-           (b) Clean Liver-only presence DiD: one-sided Fisher's exact test on
-               Liver-only (Liver+ & LB-) pair counts.
-           (c) Carryover-aware DiD ("GALD Liver+LB vs. Non-GALD all-absent/sparse"):
-               for proteins BH-FDR confirmed as quantitatively Liver > LB in
-               GALD (and not Liver-enriched in Non-GALD), tests GALD
-               Liver-enriched pairs (Liver-only OR co-detected with
-               diff >= fc_thresh) against total Non-GALD Liver detections via
-               one-sided Fisher's exact test so high-abundance targets with
-               trace LB carryover are not falsely marked unconfirmed when
-               Non-GALD has <2 co-detected pairs.
+    Step-1 paired LFQ evaluation of Liver Lysate vs. matched Lysate Buffer (LB)
+    separately within GALD and Non-GALD cohorts:
+      - Pairing uses preserved Subject_ID / Donor_ID metadata when present,
+        falling back to the l_num + 42 sample-number offset with a warning.
+      - Two complementary paired tests per cohort:
+        1) Binary presence/absence via two-sided exact McNemar binomial test on
+           discordant pairs (p < p_thresh).
+        2) Quantitative abundance on co-detected pairs (>= min_pairs) via
+           two-sided intercept-only paired limma on un-imputed log2(Liver - LB)
+           differences (BH-FDR < p_thresh and |log2FC| >= fc_thresh).
     """
     if prot_with_lb is None or prot_with_lb.empty:
         return {}
@@ -985,16 +1073,17 @@ def analyze_background_ttest(
         res['liver_only'] = 0
         res['lb_only'] = 0
         res['both_tested'] = 0
-        res['enriched_pairs'] = 0
         res['mcnemar_p'] = np.nan
         res['mean_fc'] = np.nan
-        res['quant_p'] = np.nan
-        res['quant_fdr'] = np.nan
-        res['sig_absent_lb'] = False
-        res['sig_quant'] = False
+        res['limma_p'] = np.nan
+        res['limma_fdr'] = np.nan
+        res['sig_liver_pres'] = False
+        res['sig_lb_pres'] = False
+        res['sig_liver_quant'] = False
+        res['sig_lb_quant'] = False
 
         if n_total == 0:
-            return res, np.empty((len(idx), 0), dtype=float)
+            return res
 
         l_list = [l_c for l_c, _ in pairs]
         b_list = [b_c for _, b_c in pairs]
@@ -1004,149 +1093,92 @@ def analyze_background_ttest(
 
         l_pres = ~np.isnan(l_vals)
         b_pres = ~np.isnan(b_vals)
+        both_mask = l_pres & b_pres
 
         n_liver_det = l_pres.sum(axis=1)
         n_lb_det = b_pres.sum(axis=1)
         n_liver_only = (l_pres & ~b_pres).sum(axis=1)
         n_lb_only = (~l_pres & b_pres).sum(axis=1)
-        n_both = (l_pres & b_pres).sum(axis=1)
-        n_both_enr = (l_pres & b_pres & (diffs >= fc_thresh)).sum(axis=1)
+        n_both = both_mask.sum(axis=1)
 
         res['liver_det'] = n_liver_det
         res['lb_det'] = n_lb_det
         res['liver_only'] = n_liver_only
         res['lb_only'] = n_lb_only
         res['both_tested'] = n_both
-        res['enriched_pairs'] = n_liver_only + n_both_enr
 
-        # Case 1: Exact one-sided paired McNemar binomial test on discordant pairs
+        # 1) Binary presence/absence: exact two-sided McNemar binomial test on discordant pairs
         mcnemar_p = np.full(len(idx), np.nan, dtype=float)
         for i in range(len(idx)):
             lo = int(n_liver_only[i])
             bo = int(n_lb_only[i])
-            n_disc = lo + bo
-            if n_disc > 0:
-                mcnemar_p[i] = binomtest(lo, n_disc, 0.5, alternative='greater').pvalue
+            if lo + bo > 0:
+                mcnemar_p[i] = binomtest(lo, lo + bo, 0.5, alternative='two-sided').pvalue
         res['mcnemar_p'] = mcnemar_p
 
-        min_liver_det = max(3, int(np.ceil(n_total * min_liver_frac)))
-        res['sig_absent_lb'] = (
-            (res['mcnemar_p'].notna() & (res['mcnemar_p'] < p_thresh) & (res['liver_only'] > res['lb_only']))
-            | ((res['liver_det'] >= min_liver_det) & (res['lb_det'] == 0))
+        res['sig_liver_pres'] = (
+            res['mcnemar_p'].notna()
+            & (res['mcnemar_p'] < p_thresh)
+            & (res['liver_only'] > res['lb_only'])
+        )
+        res['sig_lb_pres'] = (
+            res['mcnemar_p'].notna()
+            & (res['mcnemar_p'] < p_thresh)
+            & (res['lb_only'] > res['liver_only'])
         )
 
-        # Case 2: Quantitative paired t-test on co-detected pairs (BH-FDR controlled)
-        if n_total >= 2:
-            mean_fc = np.full(len(idx), np.nan, dtype=float)
-            quant_p = np.full(len(idx), np.nan, dtype=float)
+        # 2) Quantitative abundance: two-sided paired limma on co-detected log2(Liver - LB) differences
+        pair_means = np.where(both_mask, 0.5 * (l_vals + b_vals), np.nan)
+        ave_int = pd.Series(
+            [float(np.nanmean(pair_means[i])) if n_both[i] > 0 else np.nan for i in range(len(idx))],
+            index=idx,
+        )
+        res['mean_fc'] = [
+            float(np.nanmean(diffs[i])) if n_both[i] >= 1 else np.nan for i in range(len(idx))
+        ]
 
-            for i in range(len(idx)):
-                if n_both[i] >= 1:
-                    valid_d = diffs[i, ~np.isnan(diffs[i])]
-                    mean_fc[i] = float(np.mean(valid_d))
-                    if len(valid_d) >= 2 and np.std(valid_d, ddof=1) > 0:
-                        _, p = ttest_1samp(valid_d, 0.0, alternative='greater')
-                        quant_p[i] = p
+        limma_res = _run_paired_limma_r(
+            diffs, ave_int, idx, min_pairs=min_pairs, rscript_bin=rscript_bin
+        )
+        if not limma_res.empty:
+            res.loc[limma_res.index, 'mean_fc'] = limma_res['Log2FC']
+            res.loc[limma_res.index, 'limma_p'] = limma_res['p_value']
+            res.loc[limma_res.index, 'limma_fdr'] = limma_res['FDR']
 
-            res['mean_fc'] = mean_fc
-            res['quant_p'] = quant_p
-
-            valid_q = res['quant_p'].dropna()
-            if not valid_q.empty:
-                _, q_fdr, _, _ = multipletests(valid_q.values, method='fdr_bh')
-                res.loc[valid_q.index, 'quant_fdr'] = q_fdr
-
-            res['sig_quant'] = (
+            res['sig_liver_quant'] = (
                 res['mean_fc'].notna()
-                & res['quant_fdr'].notna()
+                & res['limma_fdr'].notna()
                 & (res['mean_fc'] >= fc_thresh)
-                & (res['quant_fdr'] < p_thresh)
+                & (res['limma_fdr'] < p_thresh)
+            )
+            res['sig_lb_quant'] = (
+                res['mean_fc'].notna()
+                & res['limma_fdr'].notna()
+                & (res['mean_fc'] <= -fc_thresh)
+                & (res['limma_fdr'] < p_thresh)
             )
 
-        return res, diffs
+        return res
 
-    gald_res, gald_diffs = run_paired_cohort(gald_pairs)
-    nongald_res, nongald_diffs = run_paired_cohort(nongald_pairs)
+    gald_res = run_paired_cohort(gald_pairs)
+    nongald_res = run_paired_cohort(nongald_pairs)
 
-    # Case 3: Direct Difference-in-Differences (Delta_GALD > Delta_NonGALD)
     idx = wide_log2.index
-    n_genes = len(idx)
     n_gald = len(gald_pairs)
     n_nongald = len(nongald_pairs)
 
-    did_fc = np.full(n_genes, np.nan, dtype=float)
-    did_quant_p = np.full(n_genes, np.nan, dtype=float)
-    did_pres_p = np.full(n_genes, np.nan, dtype=float)
-    did_carryover_p = np.full(n_genes, np.nan, dtype=float)
-
-    g_lo_arr = gald_res['liver_only'].values
-    ng_lo_arr = nongald_res['liver_only'].values
-    g_enr_arr = gald_res['enriched_pairs'].values
-    ng_ld_arr = nongald_res['liver_det'].values
-
-    for i in range(n_genes):
-        # 3a. Quantitative DiD: Welch's one-sided t-test on paired log2 differences (BH-FDR controlled)
-        g_d = gald_diffs[i, ~np.isnan(gald_diffs[i])] if gald_diffs.shape[1] > 0 else np.array([])
-        ng_d = nongald_diffs[i, ~np.isnan(nongald_diffs[i])] if nongald_diffs.shape[1] > 0 else np.array([])
-
-        if len(g_d) >= 1 and len(ng_d) >= 1:
-            did_fc[i] = float(np.mean(g_d) - np.mean(ng_d))
-        if len(g_d) >= 2 and len(ng_d) >= 2:
-            if np.std(g_d, ddof=1) > 0 or np.std(ng_d, ddof=1) > 0:
-                _, p_did = ttest_ind(g_d, ng_d, equal_var=False, alternative='greater')
-                did_quant_p[i] = p_did
-
-        # 3b. Clean Liver-only presence DiD: one-sided Fisher on Liver-only (Liver+ & LB-) pair counts
-        if n_gald > 0 and n_nongald > 0 and (g_lo_arr[i] > 0 or ng_lo_arr[i] > 0):
-            _, p_pres = fisher_exact(
-                [[int(g_lo_arr[i]), int(n_gald - g_lo_arr[i])],
-                 [int(ng_lo_arr[i]), int(n_nongald - ng_lo_arr[i])]],
-                alternative='greater',
-            )
-            did_pres_p[i] = p_pres
-
-        # 3c. Carryover-aware DiD ("GALD Liver+LB vs. Non-GALD all-absent/sparse"):
-        # Compare GALD Liver-enriched pairs (Liver-only OR co-detected diff >= fc_thresh)
-        # conservatively against ALL Non-GALD Liver detections.
-        if n_gald > 0 and n_nongald > 0 and (g_enr_arr[i] > 0 or ng_ld_arr[i] > 0):
-            _, p_co = fisher_exact(
-                [[int(g_enr_arr[i]), int(n_gald - g_enr_arr[i])],
-                 [int(ng_ld_arr[i]), int(n_nongald - ng_ld_arr[i])]],
-                alternative='greater',
-            )
-            did_carryover_p[i] = p_co
-
-    did_df = pd.DataFrame({
-        'did_fc': did_fc,
-        'did_quant_p': did_quant_p,
-        'did_quant_fdr': np.nan,
-        'did_pres_p': did_pres_p,
-        'did_carryover_p': did_carryover_p,
-    }, index=idx)
-
-    valid_dq = did_df['did_quant_p'].dropna()
-    if not valid_dq.empty:
-        _, dq_fdr, _, _ = multipletests(valid_dq.values, method='fdr_bh')
-        did_df.loc[valid_dq.index, 'did_quant_fdr'] = dq_fdr
-
-    did_df['sig_did_quant'] = (
-        did_df['did_fc'].notna()
-        & did_df['did_quant_fdr'].notna()
-        & (did_df['did_fc'] >= fc_thresh)
-        & (did_df['did_quant_fdr'] < p_thresh)
-    )
-    did_df['sig_did_pres'] = (
-        did_df['did_pres_p'].notna()
-        & (did_df['did_pres_p'] < p_thresh)
-        & ((g_lo_arr / max(n_gald, 1)) > (ng_lo_arr / max(n_nongald, 1)))
-    )
-    did_df['sig_did_carryover'] = (
-        gald_res['sig_quant']
-        & ~(nongald_res['sig_quant'] | nongald_res['sig_absent_lb'])
-        & did_df['did_carryover_p'].notna()
-        & (did_df['did_carryover_p'] < p_thresh)
-        & ((g_enr_arr / max(n_gald, 1)) > (ng_ld_arr / max(n_nongald, 1)))
-    )
+    def _cohort_direction(row):
+        liver_enr = bool(row['sig_liver_pres'] or row['sig_liver_quant'])
+        lb_enr = bool(row['sig_lb_pres'] or row['sig_lb_quant'])
+        if liver_enr and lb_enr:
+            return "Discordant (Liver pres / LB quant)"
+        if liver_enr:
+            return "Liver > LB"
+        if lb_enr:
+            return "LB > Liver"
+        if int(row['lb_det']) == 0:
+            return "Low Detection (0 LB)"
+        return "Not Enriched"
 
     classifications = {}
     records = []
@@ -1154,34 +1186,19 @@ def analyze_background_ttest(
     for gene in idx:
         g = gald_res.loc[gene]
         ng = nongald_res.loc[gene]
-        d = did_df.loc[gene]
 
-        gald_sig_up = bool(g['sig_absent_lb'] or g['sig_quant'])
-        nongald_sig_up = bool(ng['sig_absent_lb'] or ng['sig_quant'])
-        gald_gt_ctrl = bool(d['sig_did_quant'] or d['sig_did_pres'] or d['sig_did_carryover'])
+        gald_liver = bool(g['sig_liver_pres'] or g['sig_liver_quant'])
+        nongald_liver = bool(ng['sig_liver_pres'] or ng['sig_liver_quant'])
+        any_lb_enr = bool(g['sig_lb_pres'] or g['sig_lb_quant'] or ng['sig_lb_pres'] or ng['sig_lb_quant'])
 
-        if gald_sig_up and gald_gt_ctrl:
-            if bool(g['sig_absent_lb']) and bool(d['sig_did_pres']) and not bool(d['sig_did_quant']):
-                cat = "GALD-Enriched Over LB & Controls (Absent in LB)"
-            elif bool(d['sig_did_carryover']) and not bool(d['sig_did_quant']) and not bool(d['sig_did_pres']):
-                cat = "GALD-Enriched Over LB & Controls (Trace LB Carryover)"
-            else:
-                cat = "GALD-Enriched Over LB & Controls"
-        elif gald_sig_up and nongald_sig_up:
-            if bool(g['sig_absent_lb']) and bool(ng['sig_absent_lb']):
-                cat = "Shared Liver Enrichment (Absent in LB)"
-            else:
-                cat = "Shared Liver Enrichment (GALD & Non-GALD)"
-        elif gald_sig_up and not nongald_sig_up:
-            if bool(g['sig_absent_lb']):
-                cat = "Liver-Enriched in GALD (Unconfirmed vs Controls, Absent in LB)"
-            else:
-                cat = "Liver-Enriched in GALD (Unconfirmed vs Controls)"
-        elif nongald_sig_up and not gald_sig_up:
-            if bool(ng['sig_absent_lb']):
-                cat = "Non-GALD Liver Enrichment (Absent in LB)"
-            else:
-                cat = "Non-GALD Liver Enrichment"
+        if gald_liver and nongald_liver:
+            cat = "Liver-Enriched (GALD & Non-GALD)"
+        elif gald_liver:
+            cat = "Liver-Enriched in GALD Only"
+        elif nongald_liver:
+            cat = "Liver-Enriched in Non-GALD Only"
+        elif any_lb_enr:
+            cat = "Buffer-Enriched Contaminant / Carryover (LB > Liver)"
         elif int(g['lb_det']) == 0 and int(ng['lb_det']) == 0:
             cat = "Low Detection (Absent in LB)"
         else:
@@ -1191,41 +1208,33 @@ def analyze_background_ttest(
         records.append({
             'Gene': gene,
             'Category': cat,
-            'DiD_Log2FC_GALD_vs_NonGALD': d['did_fc'],
-            'DiD_Quant_p': d['did_quant_p'],
-            'DiD_Quant_FDR': d['did_quant_fdr'],
-            'DiD_Pres_Fisher_p': d['did_pres_p'],
-            'DiD_Carryover_Fisher_p': d['did_carryover_p'],
+            'GALD_Status': _cohort_direction(g),
+            'NonGALD_Status': _cohort_direction(ng),
             'GALD_Liver_Det': int(g['liver_det']),
             'GALD_LB_Det': int(g['lb_det']),
             'GALD_LiverOnly_Pairs': int(g['liver_only']),
             'GALD_LBOnly_Pairs': int(g['lb_only']),
             'GALD_Both_Pairs_Tested': int(g['both_tested']),
-            'GALD_Enriched_Pairs': int(g['enriched_pairs']),
             'GALD_Pairs_Total': n_gald,
             'GALD_McNemar_p': g['mcnemar_p'],
             'GALD_Log2FC_Liver_vs_LB': g['mean_fc'],
-            'GALD_p_value': g['quant_p'],
-            'GALD_FDR': g['quant_fdr'],
+            'GALD_Limma_p': g['limma_p'],
+            'GALD_Limma_FDR': g['limma_fdr'],
             'NonGALD_Liver_Det': int(ng['liver_det']),
             'NonGALD_LB_Det': int(ng['lb_det']),
             'NonGALD_LiverOnly_Pairs': int(ng['liver_only']),
             'NonGALD_LBOnly_Pairs': int(ng['lb_only']),
             'NonGALD_Both_Pairs_Tested': int(ng['both_tested']),
-            'NonGALD_Enriched_Pairs': int(ng['enriched_pairs']),
             'NonGALD_Pairs_Total': n_nongald,
             'NonGALD_McNemar_p': ng['mcnemar_p'],
             'NonGALD_Log2FC_Liver_vs_LB': ng['mean_fc'],
-            'NonGALD_p_value': ng['quant_p'],
-            'NonGALD_FDR': ng['quant_fdr'],
+            'NonGALD_Limma_p': ng['limma_p'],
+            'NonGALD_Limma_FDR': ng['limma_fdr'],
         })
 
     if records and out_dir is not None:
         bg_df = pd.DataFrame(records).sort_values(
-            by=[
-                'Category', 'DiD_Quant_FDR', 'DiD_Pres_Fisher_p',
-                'DiD_Carryover_Fisher_p', 'GALD_FDR', 'GALD_McNemar_p'
-            ],
+            by=['Category', 'GALD_Limma_FDR', 'GALD_McNemar_p', 'Gene'],
             na_position='last',
         )
         out_path = Path(out_dir) / f"{engine_name}_Background_LB_vs_Liver_Separated.tsv"
@@ -1233,7 +1242,8 @@ def analyze_background_ttest(
 
         counts = bg_df['Category'].value_counts().to_dict()
         print(
-            f"    [{engine_name} Paired LB vs Liver | Pairing={pairing_desc} | "
+            f"    [{engine_name} Paired LB vs Liver (Two-Sided McNemar + Paired limma, "
+            f"|log2FC|>={fc_thresh}, FDR<{p_thresh}) | Pairing={pairing_desc} | "
             f"GALD n={n_gald}, Non-GALD n={n_nongald}]"
         )
         for k_cat, v_cnt in counts.items():
@@ -1244,15 +1254,12 @@ def analyze_background_ttest(
                 row_hl = bg_df[bg_df['Gene'] == hl].iloc[0]
                 print(
                     f"      * Target {hl}: {classifications[hl]} "
-                    f"(DiD FC={row_hl['DiD_Log2FC_GALD_vs_NonGALD']:.2f}, "
-                    f"DiD_Q_FDR={row_hl['DiD_Quant_FDR']:.3g}, DiD_P_p={row_hl['DiD_Pres_Fisher_p']:.3g}, "
-                    f"DiD_CO_p={row_hl['DiD_Carryover_Fisher_p']:.3g} | "
-                    f"GALD Liver/LB={row_hl['GALD_Liver_Det']}/{row_hl['GALD_LB_Det']} "
-                    f"[LO={row_hl['GALD_LiverOnly_Pairs']}, BO={row_hl['GALD_LBOnly_Pairs']}, Enr={row_hl['GALD_Enriched_Pairs']}], "
-                    f"McNemar_p={row_hl['GALD_McNemar_p']:.3g}, FC={row_hl['GALD_Log2FC_Liver_vs_LB']:.2f}, FDR={row_hl['GALD_FDR']:.3g} | "
-                    f"Non-GALD Liver/LB={row_hl['NonGALD_Liver_Det']}/{row_hl['NonGALD_LB_Det']} "
-                    f"[LO={row_hl['NonGALD_LiverOnly_Pairs']}, BO={row_hl['NonGALD_LBOnly_Pairs']}], "
-                    f"McNemar_p={row_hl['NonGALD_McNemar_p']:.3g}, FC={row_hl['NonGALD_Log2FC_Liver_vs_LB']:.2f}, FDR={row_hl['NonGALD_FDR']:.3g})"
+                    f"(GALD [{row_hl['GALD_Status']}]: Liver/LB={row_hl['GALD_Liver_Det']}/{row_hl['GALD_LB_Det']} "
+                    f"[LO={row_hl['GALD_LiverOnly_Pairs']}, BO={row_hl['GALD_LBOnly_Pairs']}, Both={row_hl['GALD_Both_Pairs_Tested']}], "
+                    f"McNemar_p={row_hl['GALD_McNemar_p']:.3g}, FC={row_hl['GALD_Log2FC_Liver_vs_LB']:.2f}, FDR={row_hl['GALD_Limma_FDR']:.3g} | "
+                    f"Non-GALD [{row_hl['NonGALD_Status']}]: Liver/LB={row_hl['NonGALD_Liver_Det']}/{row_hl['NonGALD_LB_Det']} "
+                    f"[LO={row_hl['NonGALD_LiverOnly_Pairs']}, BO={row_hl['NonGALD_LBOnly_Pairs']}, Both={row_hl['NonGALD_Both_Pairs_Tested']}], "
+                    f"McNemar_p={row_hl['NonGALD_McNemar_p']:.3g}, FC={row_hl['NonGALD_Log2FC_Liver_vs_LB']:.2f}, FDR={row_hl['NonGALD_Limma_FDR']:.3g})"
                 )
 
     return classifications
@@ -1433,15 +1440,15 @@ def compile_master_summary(mq_res, fp_res, mq_all, fp_all, out_dir):
             'Fisher_AboveAvgInt(MQ|FP)': f"{fmt(fa_mq)}|{fmt(fa_fp)}",
             'HighInt_GALD_Exclusive(MQ|FP)': f"{excl_mq}|{excl_fp}",
             'RF_Top20_Support(MQ|FP)': f"{fmt(r_mq)}|{fmt(r_fp)}",
-            'Background_TTest(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
-            'Background_TTest(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
         })
 
     master_df = pd.DataFrame(summary_rows)
     out_file = Path(out_dir) / "MASTER_CrossEngine_Relevant_Proteins.tsv"
 
     if not master_df.empty:
-        master_df = master_df.sort_values(by=['Background_TTest(MQ)', 'Gene'])
+        master_df = master_df.sort_values(by=['Background_Status(MQ)', 'Gene'])
         master_df.to_csv(out_file, sep='\t', index=False)
         print(master_df.to_string(index=False))
     else:
@@ -1511,12 +1518,12 @@ def compile_above_avg_fisher_overlap(mq_res, fp_res, mq_all, fp_all, out_dir, hi
             'MQ_Presence_and_RawP': mq_pres,
             'FP_Presence_and_RawP': fp_pres,
             'GALD Peptide Interval': pep_string,
-            'Background_TTest(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
-            'Background_TTest(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
         })
 
     overlap_df = pd.DataFrame(rows).sort_values(
-        by=['Background_TTest(MQ)', 'Exclusivity(MQ)', 'Gene']
+        by=['Background_Status(MQ)', 'Exclusivity(MQ)', 'Gene']
     )
     overlap_df.to_csv(out_file, sep='\t', index=False)
     print(f"Found {len(overlap_df)} overlapping above-average GALD intensity Fisher hits:")
@@ -1630,8 +1637,8 @@ def compile_high_intensity_exclusive_summary(mq_res, fp_res, mq_all, fp_all, out
             'Ctrl_Log2Int_IfDet(MQ|FP)': f"{fmt_f(mq_ctrl_int, 2)}|{fmt_f(fp_ctrl_int, 2)}",
             'Main_Test_Status(MQ|FP)': f"{_summarize_status(mq_e)}|{_summarize_status(fp_e)}",
             'GALD Peptide Interval': pep_string,
-            'Background_TTest(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
-            'Background_TTest(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
             'MQ_Details': _fmt_details(mq_e),
             'FP_Details': _fmt_details(fp_e),
         })
@@ -1653,7 +1660,7 @@ def compile_high_intensity_exclusive_summary(mq_res, fp_res, mq_all, fp_all, out
         'Gene', 'Candidate', 'Engine_Support', 'Independent_Runs(MQ|FP)',
         'Max_GALD_RobustZ(MQ|FP)', 'Max_GALD_Int_Pct(MQ|FP)',
         'Peak_GALD_Log2Int(MQ|FP)', 'Ctrl_Log2Int_IfDet(MQ|FP)',
-        'Main_Test_Status(MQ|FP)', 'Background_TTest(MQ)', 'Background_TTest(FP)',
+        'Main_Test_Status(MQ|FP)', 'Background_Status(MQ)', 'Background_Status(FP)',
     ]
     print(hi_df[display_cols].head(30).to_string(index=False))
     if len(hi_df) > 30:

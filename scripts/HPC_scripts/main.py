@@ -18,6 +18,7 @@ from helper_functions.master_analytical_modules import (
     analyze_volcano, analyze_fisher, analyze_pca, analyze_rf,
     analyze_background_ttest, detect_high_intensity_exclusive,
     export_engine_tables, compile_master_summary,
+    compile_single_engine_standouts,
     compile_above_avg_fisher_overlap, compile_high_intensity_exclusive_summary
 )
 from helper_functions.load_fragPipe_proteomic_data import load_fragPipe_proteomic_data
@@ -32,6 +33,7 @@ pd.set_option('display.width', 1000)
 # ==========================================
 RUN_VOLCANO, RUN_FISHER, RUN_PCA, RUN_RF, RUN_BACKGROUND_TTEST, RUN_SUMMARY = True, True, True, True, True, True
 RUN_HIGH_INT_EXCLUSIVE = True
+RUN_SINGLE_ENGINE_STANDOUTS = True
 
 USE_FDR = True
 P_CUTOFF = 0.05
@@ -342,6 +344,9 @@ if __name__ == "__main__":
 
     if RUN_SUMMARY:
         compile_master_summary(mq_results, fp_results, mq_all, fp_all, OUT_DIR)
+
+    if RUN_SINGLE_ENGINE_STANDOUTS:
+        compile_single_engine_standouts(mq_results, fp_results, mq_all, fp_all, OUT_DIR, HIGHLIGHT_GENES)
 
     if RUN_FISHER:
         compile_above_avg_fisher_overlap(mq_results, fp_results, mq_all, fp_all, OUT_DIR, HIGHLIGHT_GENES)

@@ -1455,6 +1455,177 @@ def compile_master_summary(mq_res, fp_res, mq_all, fp_all, out_dir):
         print("No proteins passed significance across >=2 independent runs in BOTH engines.")
 
 
+
+def compile_single_engine_standouts(
+    mq_res,
+    fp_res,
+    mq_all,
+    fp_all,
+    out_dir,
+    highlight_genes,
+    min_runs=2,
+    min_subsets=3,
+):
+    """
+    Diagnostic summary of single-engine standouts: proteins significant
+    (Volcano BH-FDR or Fisher raw-p) in >= min_runs independent runs (or
+    >= min_subsets unique pairwise comparisons) in ONLY ONE search engine,
+    excluding proteins already captured by the cross-engine master summary.
+    """
+    print(
+        "\n" + "=" * 70
+        + f"\n🔎 SINGLE-ENGINE STANDOUTS (Significant in >={min_runs} runs or >={min_subsets} subsets in ONE engine only)\n"
+        + "=" * 70
+    )
+
+    def get_all_hits(res, gene):
+        return res['volcano_hits'].get(gene, []) + res['fisher_hits'].get(gene, [])
+
+    def get_sig_runs(res, gene):
+        return sorted({h.split('_')[0] for h in get_all_hits(res, gene) if '_' in h})
+
+    def get_sig_subsets(res, gene):
+        return sorted({h.rsplit('(', 1)[0] for h in get_all_hits(res, gene) if '(' in h})
+
+    def get_master_passed(res):
+        all_g = set(res['volcano_hits'].keys()) | set(res['fisher_hits'].keys())
+        return {g for g in all_g if len(get_sig_runs(res, g)) >= min_runs}
+
+    def get_standout_candidates(res):
+        all_g = set(res['volcano_hits'].keys()) | set(res['fisher_hits'].keys())
+        return {
+            g for g in all_g
+            if (len(get_sig_runs(res, g)) >= min_runs) or (len(get_sig_subsets(res, g)) >= min_subsets)
+        }
+
+    mq_master = get_master_passed(mq_res)
+    fp_master = get_master_passed(fp_res)
+    cross_engine_master = mq_master.intersection(fp_master)
+
+    mq_cand = get_standout_candidates(mq_res) - cross_engine_master
+    fp_cand = get_standout_candidates(fp_res) - cross_engine_master
+    standout_genes = sorted(mq_cand | fp_cand)
+
+    out_file = Path(out_dir) / "MASTER_SingleEngine_Standouts.tsv"
+
+    if not standout_genes:
+        print("No single-engine standout proteins found outside the cross-engine master summary.")
+        return
+
+    r6_mq_pep = _exclude_lb_samples(mq_all['run6_with_LB'].get('pep'))
+    r6_fp_pep = _exclude_lb_samples(fp_all['run6_with_LB'].get('pep'))
+
+    mq_peaks = mq_res.get('gene_int_peak', {})
+    fp_peaks = fp_res.get('gene_int_peak', {})
+
+    fmt_f = lambda v, dec=1: f"{v:.{dec}f}" if (v is not None and np.isfinite(v)) else "-"
+    fmt = lambda x: str(x) if x > 0 else "-"
+
+    rows = []
+    for g in standout_genes:
+        mq_runs_list = get_sig_runs(mq_res, g)
+        fp_runs_list = get_sig_runs(fp_res, g)
+        mq_subs_list = get_sig_subsets(mq_res, g)
+        fp_subs_list = get_sig_subsets(fp_res, g)
+
+        in_mq_standout = g in mq_cand
+        in_fp_standout = g in fp_cand
+        if in_mq_standout and not in_fp_standout:
+            standout_engine = "MaxQuant Only"
+            eng_rank = 0
+            primary_runs, primary_subs = len(mq_runs_list), len(mq_subs_list)
+            other_runs_list = fp_runs_list
+        elif in_fp_standout and not in_mq_standout:
+            standout_engine = "FragPipe Only"
+            eng_rank = 1
+            primary_runs, primary_subs = len(fp_runs_list), len(fp_subs_list)
+            other_runs_list = mq_runs_list
+        else:
+            standout_engine = "Both (Subset-Only)"
+            eng_rank = 2
+            primary_runs = max(len(mq_runs_list), len(fp_runs_list))
+            primary_subs = max(len(mq_subs_list), len(fp_subs_list))
+            other_runs_list = []
+
+        if other_runs_list:
+            other_support = f"{len(other_runs_list)} run ({','.join(other_runs_list)})"
+        else:
+            other_support = "None"
+
+        v_mq = len(mq_res['volcano_hits'].get(g, []))
+        v_fp = len(fp_res['volcano_hits'].get(g, []))
+        f_mq = len(mq_res['fisher_hits'].get(g, []))
+        f_fp = len(fp_res['fisher_hits'].get(g, []))
+        fa_mq = len(mq_res.get('fisher_above_avg', {}).get(g, []))
+        fa_fp = len(fp_res.get('fisher_above_avg', {}).get(g, []))
+        r_mq = len(mq_res['rf_hits'].get(g, []))
+        r_fp = len(fp_res['rf_hits'].get(g, []))
+
+        mq_runs_str = ",".join(mq_runs_list) or "-"
+        fp_runs_str = ",".join(fp_runs_list) or "-"
+
+        excl_mq = ",".join(sorted({s.split('_')[0] for s in mq_res.get('highint_exclusive', {}).get(g, [])})) or "-"
+        excl_fp = ",".join(sorted({s.split('_')[0] for s in fp_res.get('highint_exclusive', {}).get(g, [])})) or "-"
+
+        mq_pk = mq_peaks.get(g, {})
+        fp_pk = fp_peaks.get(g, {})
+        primary_pct = mq_pk.get('max_pct') if eng_rank == 0 else fp_pk.get('max_pct')
+        sort_pct = float(primary_pct) if (primary_pct is not None and np.isfinite(primary_pct)) else -np.inf
+
+        r4_mq = get_gald_peptide_interval(mq_all['run4_no_LB'].get('pep'), g)
+        r4_fp = get_gald_peptide_interval(fp_all['run4'].get('pep'), g)
+        r5_mq = get_gald_peptide_interval(mq_all['run5_no_LB'].get('pep'), g)
+        r5_fp = get_gald_peptide_interval(fp_all['run5'].get('pep'), g)
+        r6_mq = get_gald_peptide_interval(r6_mq_pep, g)
+        r6_fp = get_gald_peptide_interval(r6_fp_pep, g)
+        pep_string = f"[MQ/FP run 4: {r4_mq}/{r4_fp}, MQ/FP run 5: {r5_mq}/{r5_fp}, MQ/FP run 6: {r6_mq}/{r6_fp}]"
+
+        rows.append({
+            '_eng_rank': eng_rank,
+            '_primary_runs': primary_runs,
+            '_primary_subs': primary_subs,
+            '_other_runs': len(other_runs_list),
+            '_sort_pct': sort_pct,
+            'Gene': g,
+            'Candidate': "*" if g in highlight_genes else "",
+            'Standout_Engine': standout_engine,
+            'Other_Engine_Support': other_support,
+            'Independent_Runs(MQ|FP)': f"{mq_runs_str}|{fp_runs_str}",
+            'Unique_Subsets(MQ|FP)': f"{len(mq_subs_list)}|{len(fp_subs_list)}",
+            'Peak_GALD_Pct(MQ|FP)': f"{fmt_f(mq_pk.get('max_pct'), 1)}|{fmt_f(fp_pk.get('max_pct'), 1)}",
+            'Peak_GALD_RobustZ(MQ|FP)': f"{fmt_f(mq_pk.get('max_z'), 2)}|{fmt_f(fp_pk.get('max_z'), 2)}",
+            'GALD Peptide Interval': pep_string,
+            'Volcano_FDR(MQ|FP)': f"{fmt(v_mq)}|{fmt(v_fp)}",
+            'Fisher_RawP(MQ|FP)': f"{fmt(f_mq)}|{fmt(f_fp)}",
+            'Fisher_AboveAvgInt(MQ|FP)': f"{fmt(fa_mq)}|{fmt(fa_fp)}",
+            'HighInt_GALD_Exclusive(MQ|FP)': f"{excl_mq}|{excl_fp}",
+            'RF_Top20_Support(MQ|FP)': f"{fmt(r_mq)}|{fmt(r_fp)}",
+            'Background_Status(MQ)': mq_res['bg_class'].get(g, "Not Evaluated"),
+            'Background_Status(FP)': fp_res['bg_class'].get(g, "Not Evaluated"),
+        })
+
+    standout_df = (
+        pd.DataFrame(rows)
+        .sort_values(
+            by=['_eng_rank', '_primary_runs', '_primary_subs', '_other_runs', '_sort_pct', 'Gene'],
+            ascending=[True, False, False, False, False, True],
+        )
+        .drop(columns=['_eng_rank', '_primary_runs', '_primary_subs', '_other_runs', '_sort_pct'])
+    )
+    standout_df.to_csv(out_file, sep='\t', index=False)
+
+    n_mq = int((standout_df['Standout_Engine'] == 'MaxQuant Only').sum())
+    n_fp = int((standout_df['Standout_Engine'] == 'FragPipe Only').sum())
+    print(f"Found {len(standout_df)} single-engine standout proteins (MaxQuant Only: {n_mq}, FragPipe Only: {n_fp}):")
+    display_cols = [
+        'Gene', 'Candidate', 'Standout_Engine', 'Other_Engine_Support',
+        'Independent_Runs(MQ|FP)', 'Unique_Subsets(MQ|FP)',
+        'Volcano_FDR(MQ|FP)', 'Fisher_RawP(MQ|FP)', 'Peak_GALD_Pct(MQ|FP)',
+        'Background_Status(MQ)', 'Background_Status(FP)',
+    ]
+    print(standout_df[display_cols].to_string(index=False))
+    print(f"Saved single-engine standouts table to: {out_file.resolve()}")
+
 def compile_above_avg_fisher_overlap(mq_res, fp_res, mq_all, fp_all, out_dir, highlight_genes):
     print(
         "\n" + "=" * 70

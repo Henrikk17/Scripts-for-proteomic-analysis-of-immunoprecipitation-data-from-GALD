@@ -15,10 +15,12 @@ import shutil
 import subprocess
 import tempfile
 
+
 from helper_functions.master_data_handlers import (
     _select_representative_protein_groups,
     get_gald_peptide_interval,
     impute_perseus,
+    resolve_feature_gene_ids,
 )
 
 try:
@@ -928,9 +930,8 @@ def analyze_background_ttest(
         else ('MaxLFQ Intensity' if 'MaxLFQ Intensity' in prot_with_lb.columns else 'Intensity')
     )
 
-    df_clean = prot_with_lb.dropna(subset=['Gene']).copy()
-    df_clean['Gene'] = df_clean['Gene'].astype(str).str.split(';').str[0].str.strip()
-    df_clean = df_clean[df_clean['Gene'].ne('') & df_clean['Gene'].str.lower().ne('nan')]
+    df_clean = resolve_feature_gene_ids(prot_with_lb, inplace=False)
+    df_clean = df_clean.dropna(subset=['Gene']).copy()
 
     if df_clean.empty or 'Sample' not in df_clean.columns:
         return {}

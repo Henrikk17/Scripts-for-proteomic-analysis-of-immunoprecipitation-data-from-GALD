@@ -6,6 +6,19 @@ from pathlib import Path
 from helper_functions.load_maxQuant_proteomic_data import load_maxQuant_proteomic_data, find_maxquant_txt_dir
 from helper_functions.load_fragPipe_proteomic_data import load_fragPipe_proteomic_data
 
+try:
+    from helper_functions.feature_id_utils import (
+        extract_leading_gene,
+        extract_leading_protein_id,
+        resolve_feature_gene_ids,
+    )
+except ImportError:
+    from feature_id_utils import (
+        extract_leading_gene,
+        extract_leading_protein_id,
+        resolve_feature_gene_ids,
+    )
+
 
 def _cache_has_subject_id(cached_dict, ref_key="run6_with_LB"):
     """Verify cached protein tables include the preserved Subject_ID column."""
@@ -16,13 +29,29 @@ def _cache_has_subject_id(cached_dict, ref_key="run6_with_LB"):
         return False
 
 
+def _ensure_feature_ids_resolved(dataset_dict):
+    """Ensure pre-existing cached protein/peptide tables resolve missing Gene IDs to leading Protein ID."""
+    if not isinstance(dataset_dict, dict):
+        return dataset_dict
+
+    for entry in dataset_dict.values():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("prot", "pep"):
+            df = entry.get(key)
+            if df is not None and not df.empty and "Gene_Source" not in df.columns:
+                resolve_feature_gene_ids(df, inplace=True)
+
+    return dataset_dict
+
+
 def get_fragpipe_imms_datasets(cache_dir, base_dir="~/results/LFQ_MBR_IM-MS", force_reload=False):
     cache_file = cache_dir / "fp_imms_master_data.pkl"
     if not force_reload and cache_file.exists():
         with open(cache_file, "rb") as f:
             cached = pickle.load(f)
         if _cache_has_subject_id(cached):
-            return cached
+            return _ensure_feature_ids_resolved(cached)
         print("♻️ Stale FragPipe cache detected (missing Subject_ID); rebuilding...")
 
     
@@ -63,7 +92,7 @@ def get_maxquant_datasets(cache_dir, base_dir="~/DTU-GALD", force_reload=False):
         with open(cache_file, "rb") as f:
             cached = pickle.load(f)
         if _cache_has_subject_id(cached):
-            return cached
+            return _ensure_feature_ids_resolved(cached)
         print("♻️ Stale MaxQuant cache detected (missing Subject_ID); rebuilding...")
 
     run_specs = {
@@ -98,6 +127,8 @@ def get_maxquant_datasets(cache_dir, base_dir="~/DTU-GALD", force_reload=False):
 def get_gald_peptide_interval(pep_df, gene):
     if pep_df is None or pep_df.empty:
         return "-"
+    if "Gene_Source" not in pep_df.columns:
+        pep_df = resolve_feature_gene_ids(pep_df, inplace=False)
     subset = pep_df[(pep_df['Gene'] == gene) & (pep_df['Group'] == 'GALD')]
     if subset.empty:
         return "0"
@@ -120,8 +151,9 @@ def build_four_subsets(prot_r4, prot_r5, prot_r6):
 def _select_representative_protein_groups(df_clean, quant_col, sample_col='Sample'):
     """
     Pivot at the Protein Group level (avoiding invalid summation of MaxLFQ intensities)
-    and select one representative protein group per leading Gene (most valid detections,
-    tie-broken by mean intensity).
+    and select one representative protein group per leading Gene (or normalized leading
+    protein ID when no gene symbol is annotated), ranked by most valid detections and
+    tie-broken by mean intensity.
     """
     if df_clean.empty:
         return pd.DataFrame()
@@ -173,9 +205,8 @@ def prep_wide_df(df, group_case, group_ctrl, min_group_frac=0.5):
         'Razor Intensity' if 'Razor Intensity' in df.columns
         else ('MaxLFQ Intensity' if 'MaxLFQ Intensity' in df.columns else 'Intensity')
     )
-    df_clean = df.dropna(subset=['Gene']).copy()
-    df_clean['Gene'] = df_clean['Gene'].astype(str).str.split(';').str[0].str.strip()
-    df_clean = df_clean[df_clean['Gene'].ne('') & df_clean['Gene'].str.lower().ne('nan')]
+    df_clean = resolve_feature_gene_ids(df, inplace=False)
+    df_clean = df_clean.dropna(subset=['Gene']).copy() if 'Gene' in df_clean.columns else df_clean.copy()
 
     s_to_g = (
         df_clean.drop_duplicates('Sample')

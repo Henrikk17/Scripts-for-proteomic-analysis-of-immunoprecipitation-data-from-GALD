@@ -7,6 +7,11 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 
+try:
+    from helper_functions.feature_id_utils import normalize_leading_genes, resolve_feature_gene_ids
+except ImportError:
+    from feature_id_utils import normalize_leading_genes, resolve_feature_gene_ids
+
 
 def find_maxquant_txt_dir(run_id_num, base_dir="~/DTU-GALD"):
     """
@@ -136,14 +141,7 @@ def load_maxQuant_proteomic_data(ROOT, annotation_file, load_peptides=True):
 
     # Clean multi-mapped MaxQuant gene names (e.g., "TAGLN2;TAGLN" -> "TAGLN2")
     if 'Gene' in prot_df.columns:
-        prot_df['Gene'] = (
-            prot_df['Gene']
-            .astype(str)
-            .str.split(';')
-            .str[0]
-            .str.strip()
-            .replace({'nan': np.nan, 'None': np.nan, '': np.nan})
-        )
+        prot_df['Gene'] = normalize_leading_genes(prot_df['Gene'])
 
     # Prioritize scalar peptide count columns over semicolon-delimited protein-group counts
     target_pep_cols = ['Razor + unique peptides', 'Peptides', 'Peptide counts (razor+unique)']
@@ -211,7 +209,11 @@ def load_maxQuant_proteomic_data(ROOT, annotation_file, load_peptides=True):
     master_prot_df = melted_prot[(melted_prot['Razor Intensity'].notna()) &
                                  (melted_prot['Razor Intensity'] > 0)].copy()
 
-    print(f"-> Loaded {len(master_prot_df)} positive LFQ protein detections.")
+    resolve_feature_gene_ids(master_prot_df, inplace=True)
+    n_fb_prot = int((master_prot_df['Gene_Source'] == 'Protein_ID').sum()) if 'Gene_Source' in master_prot_df.columns else 0
+    n_fb_ids = int(master_prot_df.loc[master_prot_df['Gene_Source'] == 'Protein_ID', 'Gene'].nunique()) if n_fb_prot > 0 else 0
+
+    print(f"-> Loaded {len(master_prot_df)} positive LFQ protein detections ({n_fb_prot} detections across {n_fb_ids} unique IDs using leading Protein_ID fallback).")
 
     # ==========================================
     # 3. LOAD & MELT PEPTIDE DATA (OPTIONAL)
@@ -242,14 +244,7 @@ def load_maxQuant_proteomic_data(ROOT, annotation_file, load_peptides=True):
     }, inplace=True, errors='ignore')
 
     if 'Gene' in pep_df.columns:
-        pep_df['Gene'] = (
-            pep_df['Gene']
-            .astype(str)
-            .str.split(';')
-            .str[0]
-            .str.strip()
-            .replace({'nan': np.nan, 'None': np.nan, '': np.nan})
-        )
+        pep_df['Gene'] = normalize_leading_genes(pep_df['Gene'])
 
     int_cols_pep = [c for c in pep_df.columns if c.startswith('LFQ intensity ')]
     if not int_cols_pep:
@@ -276,6 +271,8 @@ def load_maxQuant_proteomic_data(ROOT, annotation_file, load_peptides=True):
     melted_pep['Razor Intensity'] = pd.to_numeric(melted_pep['Razor Intensity'], errors='coerce')
     master_pep_df = melted_pep[(melted_pep['Razor Intensity'].notna()) &
                                (melted_pep['Razor Intensity'] > 0)].copy()
+
+    resolve_feature_gene_ids(master_pep_df, inplace=True)
 
     if 'Description' in prot_df.columns:
         desc_mapping = dict(zip(prot_df['Protein'], prot_df['Description']))

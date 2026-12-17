@@ -7,6 +7,11 @@ import numpy as np
 import warnings
 from pathlib import Path
 
+try:
+    from helper_functions.feature_id_utils import resolve_feature_gene_ids
+except ImportError:
+    from feature_id_utils import resolve_feature_gene_ids
+
 
 def _filter_contaminants_and_decoys(df, contam_pattern=r'contam|con__|^rev_'):
     """Filter contaminants and always exclude rev_ decoys from a FragPipe table."""
@@ -156,11 +161,11 @@ def load_fragPipe_proteomic_data(ROOT, annotation_file):
     master_prot_df = melted_prot[(melted_prot['Razor Intensity'].notna()) &
                                  (melted_prot['Razor Intensity'] > 0)].copy()
 
-    master_prot_df['Protein_short'] = master_prot_df['Protein'].apply(
-        lambda x: str(x).split('|')[1] if pd.notna(x) and '|' in str(x) else x
-    )
+    resolve_feature_gene_ids(master_prot_df, inplace=True)
+    n_fb_prot = int((master_prot_df['Gene_Source'] == 'Protein_ID').sum()) if 'Gene_Source' in master_prot_df.columns else 0
+    n_fb_ids = int(master_prot_df.loc[master_prot_df['Gene_Source'] == 'Protein_ID', 'Gene'].nunique()) if n_fb_prot > 0 else 0
 
-    print(f"-> Loaded {len(master_prot_df)} positive LFQ protein detections.")
+    print(f"-> Loaded {len(master_prot_df)} positive LFQ protein detections ({n_fb_prot} detections across {n_fb_ids} unique IDs using leading Protein_ID fallback).")
 
     # ==========================================
     # 3. LOAD & MELT PEPTIDE DATA
@@ -231,9 +236,7 @@ def load_fragPipe_proteomic_data(ROOT, annotation_file):
     desc_mapping = dict(zip(prot_df['Protein'], prot_df['Protein Description']))
     master_pep_df['Protein Description'] = master_pep_df['Protein'].map(desc_mapping)
 
-    master_pep_df['Protein_short'] = master_pep_df['Protein'].apply(
-        lambda x: str(x).split('|')[1] if pd.notna(x) and '|' in str(x) else x
-    )
+    resolve_feature_gene_ids(master_pep_df, inplace=True)
 
     print(f"-> Loaded {len(master_pep_df)} positive peptide detections.")
     print("\n✅ Data loading complete! FragPipe 'master_prot_df' and 'master_pep_df' are ready and structurally match MaxQuant output.")

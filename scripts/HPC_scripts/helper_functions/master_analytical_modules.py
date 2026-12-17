@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import tempfile
 
-
 from helper_functions.master_data_handlers import (
     _select_representative_protein_groups,
     get_gald_peptide_interval,

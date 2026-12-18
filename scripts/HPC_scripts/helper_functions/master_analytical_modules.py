@@ -1371,6 +1371,24 @@ def export_engine_tables(
             print(f"    Saved PCA top-20 loadings to: {pca_out.resolve()}")
 
 
+_SUBSET_DISPLAY_MAP = {
+    "R4_GALD_vs_Healthy": "IP1",
+    "R5_GALD_vs_Spouse": "IP2",
+    "R6_GALD_vs_Healthy": "IP3_mother",
+    "R6_GALD_vs_Spouse": "IP3_spouse",
+}
+_SUBSET_DISPLAY_ORDER = ["IP1", "IP2", "IP3_mother", "IP3_spouse"]
+
+
+def _format_sig_subsets(hits):
+    """Map hit strings like 'R6_GALD_vs_Healthy(Fisher)' to ordered display subset labels."""
+    raw_subs = {h.rsplit('(', 1)[0] for h in hits if '(' in h}
+    mapped = {_SUBSET_DISPLAY_MAP.get(s, s) for s in raw_subs}
+    ordered = [s for s in _SUBSET_DISPLAY_ORDER if s in mapped]
+    extras = sorted(mapped - set(ordered))
+    return ordered + extras
+
+
 def compile_master_summary(mq_res, fp_res, mq_all, fp_all, out_dir):
     print(
         "\n" + "=" * 70
@@ -1411,6 +1429,8 @@ def compile_master_summary(mq_res, fp_res, mq_all, fp_all, out_dir):
 
         mq_runs = ",".join(get_sig_runs(mq_res, g))
         fp_runs = ",".join(get_sig_runs(fp_res, g))
+        mq_subs = ",".join(_format_sig_subsets(mq_res['volcano_hits'].get(g, []) + mq_res['fisher_hits'].get(g, []))) or "-"
+        fp_subs = ",".join(_format_sig_subsets(fp_res['volcano_hits'].get(g, []) + fp_res['fisher_hits'].get(g, []))) or "-"
 
         excl_mq = ",".join(sorted({s.split('_')[0] for s in mq_res.get('highint_exclusive', {}).get(g, [])})) or "-"
         excl_fp = ",".join(sorted({s.split('_')[0] for s in fp_res.get('highint_exclusive', {}).get(g, [])})) or "-"
@@ -1432,6 +1452,7 @@ def compile_master_summary(mq_res, fp_res, mq_all, fp_all, out_dir):
         summary_rows.append({
             'Gene': g,
             'Independent_Runs(MQ|FP)': f"{mq_runs}|{fp_runs}",
+            'Significant_Subsets(MQ|FP)': f"{mq_subs}|{fp_subs}",
             'Peak_GALD_Pct(MQ|FP)': f"{fmt_f(mq_pk.get('max_pct'), 1)}|{fmt_f(fp_pk.get('max_pct'), 1)}",
             'Peak_GALD_RobustZ(MQ|FP)': f"{fmt_f(mq_pk.get('max_z'), 2)}|{fmt_f(fp_pk.get('max_z'), 2)}",
             'GALD Peptide Interval': pep_string,
@@ -1563,6 +1584,8 @@ def compile_single_engine_standouts(
 
         mq_runs_str = ",".join(mq_runs_list) or "-"
         fp_runs_str = ",".join(fp_runs_list) or "-"
+        mq_subs_disp = ",".join(_format_sig_subsets(get_all_hits(mq_res, g))) or "-"
+        fp_subs_disp = ",".join(_format_sig_subsets(get_all_hits(fp_res, g))) or "-"
 
         excl_mq = ",".join(sorted({s.split('_')[0] for s in mq_res.get('highint_exclusive', {}).get(g, [])})) or "-"
         excl_fp = ",".join(sorted({s.split('_')[0] for s in fp_res.get('highint_exclusive', {}).get(g, [])})) or "-"
@@ -1591,6 +1614,7 @@ def compile_single_engine_standouts(
             'Standout_Engine': standout_engine,
             'Other_Engine_Support': other_support,
             'Independent_Runs(MQ|FP)': f"{mq_runs_str}|{fp_runs_str}",
+            'Significant_Subsets(MQ|FP)': f"{mq_subs_disp}|{fp_subs_disp}",
             'Unique_Subsets(MQ|FP)': f"{len(mq_subs_list)}|{len(fp_subs_list)}",
             'Peak_GALD_Pct(MQ|FP)': f"{fmt_f(mq_pk.get('max_pct'), 1)}|{fmt_f(fp_pk.get('max_pct'), 1)}",
             'Peak_GALD_RobustZ(MQ|FP)': f"{fmt_f(mq_pk.get('max_z'), 2)}|{fmt_f(fp_pk.get('max_z'), 2)}",
@@ -1619,7 +1643,7 @@ def compile_single_engine_standouts(
     print(f"Found {len(standout_df)} single-engine standout proteins (MaxQuant Only: {n_mq}, FragPipe Only: {n_fp}):")
     display_cols = [
         'Gene', 'Candidate', 'Standout_Engine', 'Other_Engine_Support',
-        'Independent_Runs(MQ|FP)', 'Unique_Subsets(MQ|FP)',
+        'Independent_Runs(MQ|FP)', 'Significant_Subsets(MQ|FP)', 'Unique_Subsets(MQ|FP)',
         'Volcano_FDR(MQ|FP)', 'Fisher_RawP(MQ|FP)', 'Peak_GALD_Pct(MQ|FP)',
         'Background_Status(MQ)', 'Background_Status(FP)',
     ]

@@ -71,8 +71,8 @@ Open only the specific line ranges listed below instead of reading full files.
   `_filter_contaminants_and_decoys` (L16), `_extract_subject_map` (L38), `load_fragPipe_proteomic_data` (L60).
 - `scripts/HPC_scripts/fill_enriched_summary_table.py` (75 L): `summarize_enriched_table` (L23).
 - `scripts/HPC_scripts/summary_results.py` (76 L): cache depth stats script.
-- `scripts/HPC_scripts/inspect_skp1.py` (3,408 L) — raw-first forensic peptide/PSM validator (`SKP1` or `--gene`):
-  `fisher_exact_2x2` (L296), `exact_mcnemar_binomial` (L332), `load_reference_sequence` (L364), `insilico_tryptic_digest` (L418), `map_peptide_to_reference` (L518), `calc_sequence_coverage` (L616), `evaluate_coverage_expectation` (L667), `row_matches_target` (L751), `extract_mq_sample_id` (L810), `extract_fp_sample_id` (L875), `load_annotation_map` (L930), `stream_filter_tsv` (L978), `parse_raw_maxquant` (L1111), `parse_raw_fragpipe` (L1592), `parse_pkl_fallback` (L2150), `compute_coverage_row` (L2315), `compute_fisher_and_mbr_rows` (L2402), `evaluate_forensic_scorecard` (L2545), `render_markdown_report` (L2878), `render_diagnostic_figure` (L3000), `run_forensic_analysis` (L3247).
+- `scripts/HPC_scripts/inspect_skp1.py` (3,458 L) — raw-first forensic peptide/PSM validator (`SKP1` or `--gene`):
+  `fisher_exact_2x2` (L296), `exact_mcnemar_binomial` (L332), `load_reference_sequence` (L364), `insilico_tryptic_digest` (L418), `map_peptide_to_reference` (L518), `calc_sequence_coverage` (L616), `evaluate_coverage_expectation` (L667), `row_matches_target` (L751), `extract_mq_sample_id` (L817), `extract_fp_sample_id` (L887), `load_annotation_map` (L942), `stream_filter_tsv` (L990), `parse_raw_maxquant` (L1129), `parse_raw_fragpipe` (L1617), `parse_pkl_fallback` (L2184), `compute_coverage_row` (L2349), `compute_fisher_and_mbr_rows` (L2444), `evaluate_forensic_scorecard` (L2587), `render_markdown_report` (L2928), `render_diagnostic_figure` (L3050), `run_forensic_analysis` (L3297).
 
 ## Key Thresholds & IP3 Background Logic
 

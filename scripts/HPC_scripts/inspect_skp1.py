@@ -807,6 +807,13 @@ def extract_sample_num(s_name: Any) -> int | None:
     return int(m_num.group(1)) if m_num else None
 
 
+_PLATE_SLOT_RE = re.compile(r"(?<![a-z0-9])s\d+-[a-h]\d+(?![a-z0-9])", flags=re.IGNORECASE)
+
+
+def _strip_plate_slot(text: str) -> str:
+    return _PLATE_SLOT_RE.sub("", text)
+
+
 def extract_mq_sample_id(
     header: str,
     prefix: str,
@@ -814,7 +821,8 @@ def extract_mq_sample_id(
 ) -> str | None:
     """
     Strictly extract 'sample_<N>' from a MaxQuant per-sample column header
-    matching '<prefix> <sample_token>', rejecting global summary columns.
+    matching '<prefix> <sample_token>', rejecting global summary columns and
+    stripping Bruker/Evosep plate-slot tokens (e.g., S1-A1, S1-B2).
     """
     h = header.strip()
     if not h.lower().startswith(prefix.lower() + " "):
@@ -826,20 +834,21 @@ def extract_mq_sample_id(
     if low.endswith("not normalized"):
         return None
 
+    cleaned = _strip_plate_slot(rest).strip()
     cand = None
-    m_samp = re.search(r"sample[_\s-]*(\d+)", rest, flags=re.IGNORECASE)
+    m_samp = re.search(r"sample[_\s-]*(\d+)", cleaned, flags=re.IGNORECASE)
     if m_samp:
         cand = f"sample_{int(m_samp.group(1))}"
     else:
-        m_s = re.search(r"(?<![a-z0-9])s(\d+)(?!\d)", rest, flags=re.IGNORECASE)
-        if m_s:
-            cand = f"sample_{int(m_s.group(1))}"
+        m_lead = re.match(r"^0*(\d+)(?:$|[_\s-])", cleaned)
+        if m_lead:
+            cand = f"sample_{int(m_lead.group(1))}"
         else:
-            m_lead = re.match(r"^0*(\d+)(?:$|[_\s-])", rest)
-            if m_lead:
-                cand = f"sample_{int(m_lead.group(1))}"
+            m_s = re.search(r"(?<![a-z0-9])_s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
+            if m_s:
+                cand = f"sample_{int(m_s.group(1))}"
             else:
-                m_any = re.search(r"(\d+)", rest)
+                m_any = re.search(r"(\d+)", cleaned)
                 if m_any:
                     cand = f"sample_{int(m_any.group(1))}"
 
@@ -855,16 +864,21 @@ def extract_mq_value_sample_id(raw_value: str, valid_samples: set[str] | None = 
     s = str(raw_value).strip()
     if not s or s.lower() in MISSING_TOKENS:
         return None
-    m_samp = re.search(r"sample[_\s-]*(\d+)", s, flags=re.IGNORECASE)
+    cleaned = _strip_plate_slot(s).strip()
+    m_samp = re.search(r"sample[_\s-]*(\d+)", cleaned, flags=re.IGNORECASE)
     if m_samp:
         cand = f"sample_{int(m_samp.group(1))}"
     else:
-        m_s = re.search(r"(?<![a-z0-9])_?s(\d+)(?!\d)", s, flags=re.IGNORECASE)
-        if m_s:
-            cand = f"sample_{int(m_s.group(1))}"
+        m_lead = re.match(r"^0*(\d+)(?:$|[_\s-])", cleaned)
+        if m_lead:
+            cand = f"sample_{int(m_lead.group(1))}"
         else:
-            m_exact = re.match(r"^0*(\d+)$", s)
-            cand = f"sample_{int(m_exact.group(1))}" if m_exact else None
+            m_s = re.search(r"(?<![a-z0-9])_s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
+            if m_s:
+                cand = f"sample_{int(m_s.group(1))}"
+            else:
+                m_exact = re.match(r"^0*(\d+)$", cleaned)
+                cand = f"sample_{int(m_exact.group(1))}" if m_exact else None
     if cand is None:
         return None
     if valid_samples is not None and cand not in valid_samples:
@@ -1095,7 +1109,9 @@ def _is_msms_label_mq(val: str) -> bool:
 
 def _is_mbr_label_mq(val: str) -> bool:
     low = str(val).strip().lower()
-    return "match" in low
+    if not low or "unmatch" in low or low in {"none", "na", "nan", "-"}:
+        return False
+    return "by matching" in low or low in {"match", "matched", "mbr"} or "multi-match" in low
 
 
 def _is_msms_label_fp(val: str) -> bool:
@@ -1105,7 +1121,9 @@ def _is_msms_label_fp(val: str) -> bool:
 
 def _is_mbr_label_fp(val: str) -> bool:
     low = str(val).strip().lower()
-    return "mbr" in low or "match" in low
+    if not low or "unmatch" in low or low in {"none", "na", "nan", "0", "false", "-"}:
+        return False
+    return "mbr" in low or low in {"match", "matched", "by matching"}
 
 
 def parse_raw_maxquant(
@@ -1146,7 +1164,14 @@ def parse_raw_maxquant(
         with open(prot_file, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
             reader = csv.DictReader(fh, delimiter="\t")
             headers = reader.fieldnames or []
+            raw_lfq_headers = [c for c in headers if c.startswith("LFQ intensity ") and not c.lower().endswith("not normalized")]
             lfq_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "LFQ intensity", valid_samples))}
+            if raw_lfq_headers and len(lfq_cols) < 0.5 * len(raw_lfq_headers):
+                print(
+                    f"[WARN] {experiment} MaxQuant: only {len(lfq_cols)}/{len(raw_lfq_headers)} "
+                    f"'LFQ intensity ' columns mapped to unique sample IDs "
+                    f"(examples: {raw_lfq_headers[:2]}). Check sample naming regex!"
+                )
             raw_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "Intensity", valid_samples))}
             id_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "Identification type", valid_samples))}
             msms_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "MS/MS count", valid_samples))}
@@ -1998,6 +2023,7 @@ def parse_raw_fragpipe(
                     pep_msms_by_samp[samp].add(p_clean)
                     pep_seq_by_samp[samp].add(p_clean)
 
+        psm_max_prob: dict[str, float] = {}
         for p_clean, rows in sorted(psm_by_pep.items()):
             hyps = [v for r in rows if (v := _to_float(r.get("Hyperscore"))) is not None]
             dhyps = [
@@ -2007,6 +2033,8 @@ def parse_raw_fragpipe(
             ]
             exps = [v for r in rows if (v := _to_float(r.get("Expectation"))) is not None]
             probs = [v for r in rows if (v := _to_float(r.get("Probability") or r.get("PeptideProphet Probability"))) is not None]
+            if probs:
+                psm_max_prob[p_clean] = max(probs)
             dmass = [abs(v) for r in rows if (v := _to_float(r.get("Delta Mass"))) is not None]
             rts = [v for r in rows if (v := _to_float(r.get("Retention"))) is not None]
             ims = [v for r in rows if (v := _to_float(r.get("Ion Mobility"))) is not None]
@@ -2037,6 +2065,12 @@ def parse_raw_fragpipe(
                 "Median_Peak_Cov_Pct": None,
                 "Median_Int_Cov_Pct": None,
             })
+
+        # Backfill peptide-level probability from psm.tsv when combined_peptide.tsv omits it
+        if psm_max_prob:
+            for pr in pep_records:
+                if pr.get("Score_or_Prob") is None and pr["Peptide_Sequence"] in psm_max_prob:
+                    pr["Score_or_Prob"] = round(psm_max_prob[pr["Peptide_Sequence"]], 4)
 
     # Reconcile MBR flag from peptide table to protein level
     for s, mbr_seqs in pep_mbr_by_samp.items():
@@ -2331,6 +2365,14 @@ def compute_coverage_row(
         if not st["is_lb"] and st["group"] == COHORT_GALD:
             gald_seqs.update(st["seqs_all"])
 
+    # Fall back to global clean peptide inventory if per-sample mapping yielded zero sequences
+    if not all_seqs and ds.get("pep_records"):
+        all_seqs.update(
+            pr["Peptide_Sequence"]
+            for pr in ds["pep_records"]
+            if pr.get("Peptide_Sequence") and not pr.get("Contaminant_Flag") and not pr.get("Reverse_Flag")
+        )
+
     cov_all = calc_sequence_coverage(sorted(all_seqs), ref_seq, obs_pos)
     cov_gald = calc_sequence_coverage(sorted(gald_seqs), ref_seq, obs_pos)
     cov_msms = calc_sequence_coverage(sorted(msms_seqs), ref_seq, obs_pos)
@@ -2585,6 +2627,14 @@ def evaluate_forensic_scorecard(
     fp_probs = [r["Score_or_Prob"] for r in pg_rows if "FragPipe" in r["Engine"] and r.get("Score_or_Prob") is not None]
     mq_peps = [r["PEP_or_Expect"] for r in pep_rows if "MaxQuant" in r["Engine"] and r.get("PEP_or_Expect") is not None]
     fp_pprobs = [r["Score_or_Prob"] for r in pep_rows if "FragPipe" in r["Engine"] and r.get("Score_or_Prob") is not None]
+    if not fp_pprobs:
+        fp_pprobs = [r["Top_Pep_Prob"] for r in pg_rows if "FragPipe" in r["Engine"] and r.get("Top_Pep_Prob") is not None]
+    if not fp_pprobs:
+        fp_pprobs = [
+            r["Median_PEP_or_Expect"] for r in ev_rows
+            if "FragPipe" in r["Engine"] and r.get("Source_Table") == "psm.tsv"
+            and r.get("Median_PEP_or_Expect") is not None
+        ]
     best_mq_q = min(mq_qvals) if mq_qvals else None
     best_fp_p = max(fp_probs) if fp_probs else None
     best_mq_pep = min(mq_peps) if mq_peps else None

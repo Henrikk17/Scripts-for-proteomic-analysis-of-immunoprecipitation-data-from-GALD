@@ -17,16 +17,20 @@ Outputs (written under --out-dir, default ../plots/mq_vs_fragpipe_comparison):
   2. Single-engine standouts (compact Supplementary PDF per engine, 4-6 proteins/page):
        - SingleEngine_Standouts_Boxplots_MaxQuant.pdf
        - SingleEngine_Standouts_Boxplots_FragPipe.pdf
-  3. Combined 1-page summary dot-plot of all 37 significant hits across both engines
+  3. Standalone SKP1 figures (1-row PDF + 300 DPI PNG per engine):
+       - SKP1_Boxplots_MaxQuant.{pdf,png}
+       - SKP1_Boxplots_FragPipe.{pdf,png}
+  4. Combined 1-page summary dot-plot of all 37 significant hits across both engines
      with IP3 negative-control status strips:
        - All37_Significant_Hits_Summary_DotPlot.{pdf,png}
-  4. Tidy statistics table:
+  5. Tidy statistics table:
        - Candidate_Hits_Conventional_Stats.tsv
 
 Usage (from scripts/HPC_scripts/ or HPC data_analysis/ directory):
     python plot_significant_hits_boxplots.py
     python plot_significant_hits_boxplots.py --include-skp1
     python plot_significant_hits_boxplots.py --set cross
+    python plot_significant_hits_boxplots.py --set skp1
     python plot_significant_hits_boxplots.py --set dotplot
     python plot_significant_hits_boxplots.py --genes C4BPA CP SKP1 CAT
     python plot_significant_hits_boxplots.py --no-lb
@@ -92,20 +96,20 @@ COHORT_LABELS = {
     "GALD": "GALD\nmothers",
     "Healthy donor": "Normal\nmothers",
     "GALD_spouse": "GALD\nspouses",
-    "GALD (LB)": "GALD\n(LB)",
-    "Non-GALD (LB)": "Non-GALD\n(LB)",
+    "GALD (LB)": "GALD\nneg. ctrl",
+    "Non-GALD (LB)": "Non-GALD\nneg. ctrl",
 }
 
 COHORT_LEGEND_LABELS = {
     "GALD": "GALD mothers (n=14)",
     "Healthy donor": "Normal mothers (n=15)",
     "GALD_spouse": "GALD spouses (n=12)",
-    "GALD (LB)": "GALD buffer control (n=14)",
-    "Non-GALD (LB)": "Non-GALD buffer control (n=27)",
+    "GALD (LB)": "GALD negative control (n=14)",
+    "Non-GALD (LB)": "Non-GALD negative control (n=27)",
 }
 
 SHORT_BG_LABELS = {
-    "Buffer-Enriched Contaminant / Carryover (LB > Liver)": "Plasma carryover (LB > Liver)",
+    "Buffer-Enriched Contaminant / Carryover (LB > Liver)": "Plasma carryover (Neg. ctrl > Liver)",
     "Contaminant / Carryover (Not Enriched Over LB)": "Carryover (not liver-enriched)",
     "Liver-Enriched (GALD & Non-GALD)": "Liver-enriched (both groups)",
     "Liver-Enriched in GALD Only": "Liver-enriched (GALD only)",
@@ -118,7 +122,7 @@ BG_COLORS = {
     "Liver-enriched (GALD only)": "#1B9E77",
     "Liver-enriched (both groups)": "#2B8CBE",
     "Liver-enriched (non-GALD only)": "#A6BDDB",
-    "Plasma carryover (LB > Liver)": "#D95F02",
+    "Plasma carryover (Neg. ctrl > Liver)": "#D95F02",
     "Carryover (not liver-enriched)": "#FDBF6F",
     "Low detection (0 in controls)": "#BDBDBD",
     "Not detected in IP3": "#F0F0F0",
@@ -128,7 +132,7 @@ BG_LEGEND_ORDER = [
     "Liver-enriched (GALD only)",
     "Liver-enriched (both groups)",
     "Liver-enriched (non-GALD only)",
-    "Plasma carryover (LB > Liver)",
+    "Plasma carryover (Neg. ctrl > Liver)",
     "Carryover (not liver-enriched)",
     "Low detection (0 in controls)",
     "Not detected in IP3",
@@ -142,7 +146,7 @@ ENGINE_SPECS = [
 EXP_SPECS = [
     ("IP1", "IP1: GALD vs. normal mothers", ["GALD", "Healthy donor"]),
     ("IP2", "IP2: GALD vs. GALD spouses", ["GALD", "GALD_spouse"]),
-    ("IP3", "IP3: All cohorts & matched buffer controls", ["GALD", "Healthy donor", "GALD_spouse"]),
+    ("IP3", "IP3: All cohorts & matched negative controls", ["GALD", "Healthy donor", "GALD_spouse"]),
 ]
 
 COMPARISONS_BY_EXP = {
@@ -698,7 +702,12 @@ def render_boxplot_grid_page(
     and explicit sample-presence badges (k/n) inside each column.
     """
     n_rows = len(targets)
-    fig_h = max(7.2, 2.35 * n_rows + 2.55)
+    panel_h = 3.15 if n_rows == 1 else 2.35
+    row_gap_in = 0.56
+    top_in = 1.48 if subtitle else 1.18
+    bot_in = 0.58
+    fig_h = n_rows * panel_h + max(n_rows - 1, 0) * row_gap_in + top_in + bot_in
+    hspace = (row_gap_in / panel_h) if n_rows > 1 else 0.0
     width_ratios = [1.0, 1.0, 1.85] if include_lb else [1.0, 1.0, 1.35]
 
     fig, axes = plt.subplots(
@@ -707,30 +716,20 @@ def render_boxplot_grid_page(
         figsize=(14.5, fig_h),
         sharey=False,
         squeeze=False,
-        gridspec_kw={"width_ratios": width_ratios, "wspace": 0.19, "hspace": 0.28},
+        gridspec_kw={"width_ratios": width_ratios, "wspace": 0.19, "hspace": hspace},
     )
 
-    fig.suptitle(title, fontsize=14.5, fontweight="bold", y=1.0 - 0.36 / fig_h)
+    fig.suptitle(title, fontsize=14.5, fontweight="bold", y=1.0 - 0.30 / fig_h)
     if subtitle:
         fig.text(
             0.5,
-            1.0 - 0.68 / fig_h,
+            1.0 - 0.60 / fig_h,
             subtitle,
             ha="center",
             va="center",
             fontsize=9.3,
             color="#444444",
         )
-
-    handles = _build_boxplot_legend_handles(include_lb=include_lb)
-    fig.legend(
-        handles=handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 1.0 - 0.88 / fig_h),
-        ncol=len(handles),
-        frameon=False,
-        fontsize=8.3,
-    )
 
     bg_key = "BG_MQ" if eng_key == "MaxQuant" else "BG_FP"
 
@@ -861,11 +860,11 @@ def render_boxplot_grid_page(
                     zorder=5,
                 )
 
-            if is_top_row and exp_key == "IP3" and include_lb and len(cohorts) == 5:
+            if exp_key == "IP3" and include_lb and len(cohorts) == 5:
                 ax.text(
                     3.5,
                     y_max + top_pad - 0.03 * span,
-                    "Buffer controls (LB)",
+                    "Negative control",
                     ha="center",
                     va="top",
                     fontsize=6.8,
@@ -904,7 +903,7 @@ def render_boxplot_grid_page(
 
             if is_top_row:
                 col_hdr = exp_col_title if (exp_key != "IP3" or include_lb) else "IP3: All cohorts (liver lysate)"
-                ax.set_title(col_hdr, fontsize=10.3, fontweight="bold", pad=10)
+                ax.set_title(col_hdr, fontsize=10.3, fontweight="bold", pad=26)
 
             if col_idx == 0:
                 ax.set_ylabel(r"$\log_2$ LFQ intensity", fontsize=8.0, color="#333333")
@@ -934,9 +933,24 @@ def render_boxplot_grid_page(
 
         # Divider line (if requested) is drawn after subplots_adjust below.
 
-    top_margin = 1.0 - 1.38 / fig_h
-    bot_margin = 0.96 / fig_h
-    fig.subplots_adjust(left=0.175, right=0.985, top=top_margin, bottom=bot_margin)
+    fig.subplots_adjust(left=0.175, right=0.985, top=1.0 - top_in / fig_h, bottom=bot_in / fig_h)
+
+    # Repeat the colored cohort legend bar above every protein row for clarity and easy screenshotting
+    handles = _build_boxplot_legend_handles(include_lb=include_lb)
+    for row_idx in range(n_rows):
+        bbox_left = axes[row_idx, 0].get_position()
+        bbox_right = axes[row_idx, -1].get_position()
+        x_center = 0.5 * (bbox_left.x0 + bbox_right.x1)
+        fig.legend(
+            handles=handles,
+            loc="lower center",
+            bbox_to_anchor=(x_center, bbox_left.y1 + 0.05 / fig_h),
+            ncol=len(handles),
+            frameon=False,
+            fontsize=8.0,
+            columnspacing=1.2,
+            handletextpad=0.45,
+        )
 
     # Draw divider line after subplots_adjust so axis coordinates are finalized
     if divider_before_gene:
@@ -944,26 +958,11 @@ def render_boxplot_grid_page(
             if t_info["Gene"] == divider_before_gene and row_idx > 0:
                 bbox_top = axes[row_idx - 1, 0].get_position()
                 bbox_cur = axes[row_idx, 0].get_position()
-                y_mid = 0.5 * (bbox_top.y0 + bbox_cur.y1)
+                y_mid = min(bbox_top.y0 - 0.08 / fig_h, bbox_cur.y1 + 0.36 / fig_h)
                 fig.add_artist(
                     Line2D([0.03, 0.985], [y_mid, y_mid], transform=fig.transFigure, color="#666666", ls="--", lw=1.0)
                 )
 
-    footer_extra = (
-        " For FragPipe, IP3 buffer controls are plotted from the LFQ-MBR search to match the liver LFQ scale; "
-        "left-hand IP3 status reflects the dedicated no-MBR search."
-        if eng_key == "FragPipe_IMMS" and include_lb
-        else ""
-    )
-    footer = (
-        r"Independent y-axes per experiment (LFQ intensities are not comparable across runs). "
-        r"$\log_2\mathrm{FC}$ = difference in mean observed $\log_2$ LFQ intensity (GALD vs. control); "
-        r"$p_{\mathrm{adj}}$ = Benjamini–Hochberg adjusted $p$-value from empirical Bayes limma (proteins with $\geq 2$ detections/group); "
-        r"Fisher $p$ = one-sided Fisher's exact test on sample presence ($k/n$ badges). "
-        r"Bold red bracket: $\log_2\mathrm{FC}\geq 1.0$ & $p_{\mathrm{adj}}<0.05$, or Fisher $p<0.05$."
-        + footer_extra
-    )
-    fig.text(0.5, 0.17 / fig_h, footer, ha="center", va="bottom", fontsize=7.0, color="#444444")
     return fig
 
 
@@ -979,6 +978,7 @@ def save_engine_boxplot_outputs(
     save_png_single_page: bool = True,
     divider_before_gene: str | None = None,
     group_by_standout_engine: bool = False,
+    single_page_subtitle: str = "Individual sample distributions across IP1–IP3 (independent y-axes)",
 ):
     """Save compact multi-protein boxplot PDFs (and 300 DPI PNGs for single-page figures)."""
     for eng_key, eng_label in ENGINE_SPECS:
@@ -999,7 +999,7 @@ def save_engine_boxplot_outputs(
         else:
             pages = paginate_targets(targets, max_per_page=max_per_page)
             page_specs = [
-                (pg, f"Page {i} of {len(pages)}" if len(pages) > 1 else "Individual sample distributions across IP1–IP3 (independent y-axes)")
+                (pg, f"Page {i} of {len(pages)}" if len(pages) > 1 else single_page_subtitle)
                 for i, pg in enumerate(pages, start=1)
             ]
 
@@ -1287,7 +1287,7 @@ def main():
     parser.add_argument(
         "--set",
         dest="set_choice",
-        choices=["all", "cross", "single", "dotplot"],
+        choices=["all", "cross", "single", "skp1", "dotplot"],
         default="all",
         help="Which figure set(s) to generate (default: all).",
     )
@@ -1297,7 +1297,7 @@ def main():
         action="store_true",
         help="Append SKP1 as a 7th row (separated by a dashed divider) on the cross-engine figure.",
     )
-    parser.add_argument("--no-lb", action="store_true", help="Omit IP3 matched buffer control (LB) boxes.")
+    parser.add_argument("--no-lb", action="store_true", help="Omit IP3 matched negative control boxes.")
     parser.add_argument("--cache-dir", default=str(CACHE_DIR))
     parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--rscript", default=RSCRIPT_BIN)
@@ -1401,6 +1401,30 @@ def main():
             max_per_page=6,
             save_png_single_page=False,
             group_by_standout_engine=True,
+        )
+
+    if args.set_choice in ("all", "skp1"):
+        skp1_entry = next(
+            (t for t in (single_targets + cross_targets) if t["Gene"] == "SKP1"),
+            {
+                "Gene": "SKP1",
+                "Category": "Single-engine standout",
+                "Standout_Engine": "MaxQuant Only",
+                "BG_MQ": "Not detected in IP3",
+                "BG_FP": "Not detected in IP3",
+            },
+        )
+        save_engine_boxplot_outputs(
+            targets=[skp1_entry],
+            stats_lookup=stats_lookup,
+            exp_data=exp_data,
+            out_dir=out_dir,
+            file_prefix="SKP1_Boxplots",
+            title_prefix="SKP1 across IP1–IP3",
+            include_lb=(not args.no_lb),
+            max_per_page=1,
+            save_png_single_page=True,
+            single_page_subtitle="",
         )
 
     if args.set_choice in ("all", "dotplot"):

@@ -140,7 +140,7 @@ BG_LEGEND_ORDER = [
 
 ENGINE_SPECS = [
     ("MaxQuant", "MaxQuant"),
-    ("FragPipe_IMMS", "FragPipe (IM-MS)"),
+    ("FragPipe_IMMS", "FragPipe"),
 ]
 
 EXP_SPECS = [
@@ -933,7 +933,7 @@ def render_boxplot_grid_page(
 
         # Divider line (if requested) is drawn after subplots_adjust below.
 
-    fig.subplots_adjust(left=0.175, right=0.985, top=1.0 - top_in / fig_h, bottom=bot_in / fig_h)
+    fig.subplots_adjust(left=0.215, right=0.985, top=1.0 - top_in / fig_h, bottom=bot_in / fig_h)
 
     # Repeat the colored cohort legend bar above every protein row for clarity and easy screenshotting
     handles = _build_boxplot_legend_handles(include_lb=include_lb)

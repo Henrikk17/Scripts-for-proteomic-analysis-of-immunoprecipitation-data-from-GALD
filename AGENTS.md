@@ -51,7 +51,7 @@ DO NOT read, search, or edit these unless explicitly requested:
 
 ## Terminology & Plotting Conventions
 
-- Use `"normal mothers"` (not `"healthy mothers"`), `"GALD spouses"`, and `"IP1"` / `"IP2"` / `"IP3_mother"` / `"IP3_spouse"`. Avoid raw internal identifiers (`R4`/`R5`/`R6`, `'Razor Intensity'`) in user-facing titles/text.
+- Use `"unaffected mothers"` (not `"healthy mothers"` or `"normal mothers"`), `"GALD spouses"`, and `"IP1"` / `"IP2"` / `"IP3_mother"` / `"IP3_spouse"`. Avoid raw internal identifiers (`R4`/`R5`/`R6`, `'Razor Intensity'`) in user-facing titles/text.
 - Plots: conventional statistics only (no CoDA/CLR); separate independent y-axes per IP run (LFQ is not comparable across runs); label effect size as `log₂FC` (mean observed log₂ LFQ difference — never `limma Δ=`); label BH-adjusted `limma` *p*-value as `p_adj` (never `FDR=` or `q=`); show Fisher `p` on brackets only when `limma` has `< 2` obs/group; include `k/n` sample-presence badges inside boxplots; prefer compact multi-protein layouts.
 
 ## Token-Saving Navigation

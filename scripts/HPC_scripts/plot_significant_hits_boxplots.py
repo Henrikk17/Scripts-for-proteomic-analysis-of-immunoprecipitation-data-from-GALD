@@ -94,7 +94,7 @@ COHORT_COLORS = {
 
 COHORT_LABELS = {
     "GALD": "GALD\nmothers",
-    "Healthy donor": "Normal\nmothers",
+    "Healthy donor": "Unaffected\nmothers",
     "GALD_spouse": "GALD\nspouses",
     "GALD (LB)": "GALD\nneg. ctrl",
     "Non-GALD (LB)": "Non-GALD\nneg. ctrl",
@@ -102,7 +102,7 @@ COHORT_LABELS = {
 
 COHORT_LEGEND_LABELS = {
     "GALD": "GALD mothers (n=14)",
-    "Healthy donor": "Normal mothers (n=15)",
+    "Healthy donor": "Unaffected mothers (n=15)",
     "GALD_spouse": "GALD spouses (n=12)",
     "GALD (LB)": "GALD negative control (n=14)",
     "Non-GALD (LB)": "Non-GALD negative control (n=27)",
@@ -144,7 +144,7 @@ ENGINE_SPECS = [
 ]
 
 EXP_SPECS = [
-    ("IP1", "IP1: GALD vs. normal mothers", ["GALD", "Healthy donor"]),
+    ("IP1", "IP1: GALD vs. unaffected mothers", ["GALD", "Healthy donor"]),
     ("IP2", "IP2: GALD vs. GALD spouses", ["GALD", "GALD_spouse"]),
     ("IP3", "IP3: All cohorts & matched negative controls", ["GALD", "Healthy donor", "GALD_spouse"]),
 ]

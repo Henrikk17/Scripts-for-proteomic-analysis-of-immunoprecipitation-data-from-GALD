@@ -77,8 +77,8 @@ ENGINE_ROWS = [
 ]
 
 EXP_COLS = [
-    ("IP1", "IP1: GALD vs. unaffected mothers", ["GALD", "Healthy donor"]),
-    ("IP2", "IP2: GALD vs. GALD spouses", ["GALD", "GALD_spouse"]),
+    ("IP1", "IP1: GALD mothers vs. unaffected mothers", ["GALD", "Healthy donor"]),
+    ("IP2", "IP2: GALD mothers vs. GALD spouses", ["GALD", "GALD_spouse"]),
     ("IP3", "IP3: All cohorts", ["GALD", "Healthy donor", "GALD_spouse"]),
 ]
 

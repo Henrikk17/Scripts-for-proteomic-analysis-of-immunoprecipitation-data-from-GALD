@@ -32,6 +32,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")  # Force headless backend on HPC
 
+import matplotlib.patheffects as patheffects
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -281,6 +282,135 @@ def _draw_cov_ellipse(ax, x: np.ndarray, y: np.ndarray, color: str, n_std: float
     ax.add_patch(ellipse)
 
 
+def _select_label_offsets(
+    points: list[tuple[float, float]],
+    x_lim: tuple[float, float],
+    y_lim: tuple[float, float],
+) -> list[tuple[float, float, str, str]]:
+    """
+    Pick clean non-centered label positions around each scatter dot, avoiding the
+    axes border, top-left protein-count badge zone, other dots, and prior labels.
+    """
+    x0, x1 = x_lim
+    y0, y1 = y_lim
+    dx = max(x1 - x0, 1e-6)
+    dy = max(y1 - y0, 1e-6)
+
+    rx = 0.022 * dx
+    ry = 0.028 * dy
+    bw = 0.052 * dx
+    bh = 0.048 * dy
+    drx = 0.018 * dx
+    dry = 0.022 * dy
+
+    # Reserved top-left box for "n = ... proteins" badge
+    badge_x1 = x0 + 0.44 * dx
+    badge_y0 = y0 + 0.85 * dy
+
+    candidates = [
+        (rx, ry, "left", "bottom"),
+        (-rx, ry, "right", "bottom"),
+        (rx, -ry, "left", "top"),
+        (-rx, -ry, "right", "top"),
+        (0.0, ry * 1.15, "center", "bottom"),
+        (0.0, -ry * 1.15, "center", "top"),
+        (rx * 1.15, 0.0, "left", "center"),
+        (-rx * 1.15, 0.0, "right", "center"),
+    ]
+
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    chosen: list[tuple[float, float, str, str]] = []
+
+    def _box_overlap(a, b) -> bool:
+        return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+    for px, py in points:
+        best_score = None
+        best_item = None
+        best_box = None
+
+        for ox, oy, ha, va in candidates:
+            tx = px + ox
+            ty = py + oy
+            bx0 = tx if ha == "left" else (tx - bw if ha == "right" else tx - 0.5 * bw)
+            bx1 = bx0 + bw
+            by0 = ty if va == "bottom" else (ty - bh if va == "top" else ty - 0.5 * bh)
+            by1 = by0 + bh
+            box = (bx0, by0, bx1, by1)
+
+            score = 0.0
+            if bx0 < x0 or bx1 > x1 or by0 < y0 or by1 > y1:
+                score += 1000.0
+            if _box_overlap(box, (x0, badge_y0, badge_x1, y1)):
+                score += 500.0
+            for qx, qy in points:
+                dot_box = (qx - drx, qy - dry, qx + drx, qy + dry)
+                if _box_overlap(box, dot_box):
+                    score += 20.0
+            for prev_box in placed_boxes:
+                if _box_overlap(box, prev_box):
+                    score += 12.0
+
+            if best_score is None or score < best_score:
+                best_score = score
+                best_item = (tx, ty, ha, va)
+                best_box = box
+
+        placed_boxes.append(best_box)
+        chosen.append(best_item)
+
+    return chosen
+
+
+def _place_sample_labels(
+    ax,
+    coords: np.ndarray,
+    sample_names: list[str],
+    x_lim: tuple[float, float],
+    y_lim: tuple[float, float],
+):
+    """Render legible, white-outlined sample labels offset cleanly outside dots."""
+    points = [(float(coords[i, 0]), float(coords[i, 1])) for i in range(len(sample_names))]
+    offsets = _select_label_offsets(points, x_lim, y_lim)
+    stroke = [patheffects.withStroke(linewidth=2.4, foreground="white")]
+
+    texts = []
+    for s_name, (tx, ty, ha, va) in zip(sample_names, offsets):
+        texts.append(
+            ax.text(
+                tx,
+                ty,
+                _format_sample_label(s_name),
+                fontsize=8.0,
+                color="#111827",
+                ha=ha,
+                va=va,
+                path_effects=stroke,
+                zorder=6,
+            )
+        )
+
+    if adjust_text is not None and texts:
+        try:
+            adjust_text(
+                texts,
+                x=coords[:, 0],
+                y=coords[:, 1],
+                ax=ax,
+                expand=(1.35, 1.45),
+                force_points=(0.7, 0.9),
+                arrowprops=dict(arrowstyle="-", color="#6b7280", lw=0.55),
+            )
+        except TypeError:
+            adjust_text(
+                texts,
+                x=coords[:, 0],
+                y=coords[:, 1],
+                ax=ax,
+                arrowprops=dict(arrowstyle="-", color="#6b7280", lw=0.55),
+            )
+
+
 # ==========================================
 # FIGURE RENDERING
 # ==========================================
@@ -390,29 +520,25 @@ def render_pca_grid(
                         zorder=3,
                     )
 
+                ax.autoscale_view()
+                cur_x0, cur_x1 = ax.get_xlim()
+                cur_y0, cur_y1 = ax.get_ylim()
+                cur_dx = max(cur_x1 - cur_x0, 1e-6)
+                cur_dy = max(cur_y1 - cur_y0, 1e-6)
+                x_lim = (cur_x0 - 0.06 * cur_dx, cur_x1 + 0.06 * cur_dx)
+                y_lim = (cur_y0 - 0.05 * cur_dy, cur_y1 + 0.18 * cur_dy)
+                ax.set_xlim(*x_lim)
+                ax.set_ylim(*y_lim)
+
                 if label_samples:
-                    texts = [
-                        ax.text(
-                            coords[i, 0],
-                            coords[i, 1],
-                            _format_sample_label(s_name),
-                            fontsize=6.5,
-                            color="#1f2933",
-                            ha="center",
-                            va="center",
-                            zorder=4,
-                        )
-                        for i, s_name in enumerate(sample_names)
-                    ]
-                    if adjust_text is not None and texts:
-                        adjust_text(texts, ax=ax, arrowprops=dict(arrowstyle="-", color="#9ca3af", lw=0.45))
+                    _place_sample_labels(ax, coords, sample_names, x_lim, y_lim)
 
                 ax.text(
-                    0.97,
+                    0.03,
                     0.96,
                     f"n = {n_proteins:,} proteins",
                     transform=ax.transAxes,
-                    ha="right",
+                    ha="left",
                     va="top",
                     fontsize=7.8,
                     color="#4b5563",
@@ -420,7 +546,7 @@ def render_pca_grid(
                         boxstyle="round,pad=0.22",
                         facecolor="white",
                         edgecolor="#d1d5db",
-                        alpha=0.85,
+                        alpha=0.92,
                         lw=0.6,
                     ),
                     zorder=5,

@@ -16,6 +16,7 @@ All active pipeline code lives under `scripts/HPC_scripts/` (NOT at repo root):
 - `scripts/HPC_scripts/fill_enriched_summary_table.py` (75 L) — Post-run summarizer (**must be run manually after `main.py`**).
 - `scripts/HPC_scripts/inspect_skp1.py` (3,458 L) — Raw-first forensic peptide-to-PSM-to-PG validator (`SKP1` or `--gene`; 7-pillar scorecard, 4-tier Fisher, MS/MS vs. MBR, coverage expectations).
 - `scripts/HPC_scripts/plot_significant_hits_boxplots.py` (1,413 L) — Compact publication boxplots & 37-protein summary dot-plot.
+- `scripts/HPC_scripts/plot_pca_grid.py` (597 L) — Single-page 2×3 PCA grid (Row 1: MaxQuant IP1–IP3; Row 2: FragPipe IP1–IP3).
 - `annotation_folder/experiment_annotation_run{4_R876,5_R1101,6_R1344}.tsv` — Sample annotations for IP1–IP3.
 
 ## Ignore / Legacy Files

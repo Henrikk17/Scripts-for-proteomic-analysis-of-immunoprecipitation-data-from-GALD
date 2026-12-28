@@ -1,55 +1,33 @@
 #!/usr/bin/env python3
 """
-Forensic Peptide-to-Protein-Group Validation Pipeline for SKP1 (or any --gene).
+Clinician-Focused Peptide-to-Protein Validation Script for SKP1 (or any --gene).
 
-Hypothesis-neutral diagnostic script designed to rigorously validate OR dismiss
-a target protein's detection and GALD enrichment across MaxQuant (MBR ON),
-FragPipe IM-MS (MBR ON), and FragPipe IM-MS (no-MBR) datasets.
+Reads raw, unfiltered MaxQuant (MBR ON), FragPipe (MBR ON), and FragPipe
+(no-MBR) tables first (proteinGroups.txt, peptides.txt, evidence.txt, msms.txt,
+combined_protein.tsv, combined_peptide.tsv, combined_ion.tsv, and per-sample
+psm.tsv), falling back to cached .pkl tables only when raw directories are
+unavailable.
 
-Reads RAW, UNFILTERED engine tables first (proteinGroups.txt, peptides.txt,
-combined_protein.tsv, combined_peptide.tsv, plus memory-safe streaming scans of
-evidence.txt, msms.txt, combined_ion.tsv, and per-sample psm.tsv), falling back
-to cached .pkl tables only when raw directories are unavailable.
+Prints and saves a short, plain-English clinical summary with exact
+deduplicated sample counts (excluding sample_14 / sample_56), protein-level
+detection and coverage, cohort presence across LFQ vs. raw intensity vs. direct
+MS/MS, and mapped peptide identification certainty scores (MaxQuant PEP,
+FragPipe PeptideProphet probability and expectation value).
 
-Evaluates 8 orthogonal forensic dimensions:
-  1. Reference sequence & in silico tryptic observability map (e.g., P63208).
-  2. Unfiltered protein-group membership, flags (contaminant/decoy/site-only),
-     and engine identification scores vs. run-wide peer percentiles.
-  3. Non-redundant sequence coverage (%) vs. observable tryptic backbone AND
-     empirical size-matched / size+abundance-matched peer expectations.
-  4. Complete peptide inventory with tryptic termini, missed cleavages,
-     proteotypicity, biophysical properties, and cross-engine overlap.
-  5. Streaming PSM/evidence-level audit (Score, Delta score, PEP, Hyperscore,
-     Delta_Hyperscore, Expectation, PeptideProphet Prob, ppm error, RT & 1/K0
-     consistency between direct MS/MS and MBR transfers).
-  6. Direct MS/MS vs. MBR reliance audit + 4-tier Fisher's exact sensitivity
-     analysis (LFQ > 0, Raw > 0, Direct MS/MS only, >= 2 unique peptides) and
-     IP3 paired Liver vs. Lysis buffer (LB) McNemar/binomial specificity.
-  7. Per-sample evidence matrix (excluding sample_14 / sample_56 from primary
-     stats while auditing them separately so nothing is hidden).
-  8. 7-pillar objective scorecard producing a two-part verdict:
-       - Part A: Protein Detection Validity
-       - Part B: GALD Enrichment Validity
+Default outputs (written to <out-dir>/<gene>_diagnostics/):
+  <GENE>_Clinical_Summary.md
+  <GENE>_Peptide_Evidence.{pdf,png}  (unless --no-plots)
 
-Outputs (written to <out-dir>/<gene>_diagnostics/):
-  <GENE>_01_protein_groups_and_scores.tsv
-  <GENE>_02_coverage_and_expectations.tsv
-  <GENE>_03_tryptic_observability_map.tsv
-  <GENE>_04_peptide_inventory.tsv
-  <GENE>_05_evidence_and_psm_details.tsv
-  <GENE>_06_msms_vs_mbr_and_fisher_sensitivity.tsv
-  <GENE>_07_per_sample_evidence_matrix.tsv
-  <GENE>_08_scorecard_verdict.tsv
+Optional verbose outputs (enabled with --full-tsv):
+  <GENE>_01_protein_groups_and_scores.tsv ... <GENE>_08_scorecard_verdict.tsv
   <GENE>_Forensic_Report.md
-  <GENE>_Forensic_Diagnostic_Summary.{pdf,png}  (unless --no-plots)
 
-Core parsing, digestion, exact statistics, coverage evaluation, and scorecard
-logic use the Python standard library only so they run cleanly in minimal
-environments and are directly unit-testable offline.
+Core parsing, exact statistics, and summary formatting use Python stdlib only.
 
 Usage:
     python scripts/HPC_scripts/inspect_skp1.py
     python scripts/HPC_scripts/inspect_skp1.py --gene SKP1 --skip-psm-scan
+    python scripts/HPC_scripts/inspect_skp1.py --gene SKP1 --full-tsv
     python scripts/HPC_scripts/inspect_skp1.py --gene CP --accessions P00450 --fasta human.fasta
 """
 
@@ -174,11 +152,11 @@ RUN_SPECS = [
 
 # Cohort display order & labels (repository terminology rules)
 COHORT_GALD = "GALD mothers"
-COHORT_NORMAL = "Normal mothers"
+COHORT_NORMAL = "Unaffected mothers"
 COHORT_SPOUSE = "GALD spouses"
-COHORT_GALD_LB = "GALD mothers (LB)"
-COHORT_NORMAL_LB = "Normal mothers (LB)"
-COHORT_SPOUSE_LB = "GALD spouses (LB)"
+COHORT_GALD_LB = "GALD mothers (neg. ctrl)"
+COHORT_NORMAL_LB = "Unaffected mothers (neg. ctrl)"
+COHORT_SPOUSE_LB = "GALD spouses (neg. ctrl)"
 
 
 # =============================================================================
@@ -873,7 +851,7 @@ def extract_mq_value_sample_id(raw_value: str, valid_samples: set[str] | None = 
         if m_lead:
             cand = f"sample_{int(m_lead.group(1))}"
         else:
-            m_s = re.search(r"(?<![a-z0-9])_s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
+            m_s = re.search(r"(?<![a-z0-9])_?s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
             if m_s:
                 cand = f"sample_{int(m_s.group(1))}"
             else:
@@ -933,11 +911,11 @@ def extract_fp_sample_id(
 def normalize_cohort_group(raw_group: str) -> str:
     up = str(raw_group).strip().upper()
     if "SPOUSE" in up:
-        return "GALD spouses"
-    if "HEALTHY" in up or "NORMAL" in up or "DONOR" in up or "CTRL" in up:
-        return "Normal mothers"
+        return COHORT_SPOUSE
+    if "HEALTHY" in up or "NORMAL" in up or "UNAFFECTED" in up or "DONOR" in up or "CTRL" in up:
+        return COHORT_NORMAL
     if "GALD" in up and "NON" not in up:
-        return "GALD mothers"
+        return COHORT_GALD
     return str(raw_group).strip()
 
 
@@ -965,7 +943,7 @@ def load_annotation_map(annot_path: Path) -> dict[str, dict[str, Any]]:
             else:
                 is_lb = snum is not None and 43 <= snum <= 84
             grp = normalize_cohort_group(cond)
-            cohort = f"{grp} (LB)" if is_lb else grp
+            cohort = f"{grp} (neg. ctrl)" if is_lb else grp
             # Strict Run 6 pairing: sample_k <-> sample_(k+42)
             pair_key = ""
             if snum is not None:
@@ -1166,11 +1144,13 @@ def parse_raw_maxquant(
             headers = reader.fieldnames or []
             raw_lfq_headers = [c for c in headers if c.startswith("LFQ intensity ") and not c.lower().endswith("not normalized")]
             lfq_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "LFQ intensity", valid_samples))}
-            if raw_lfq_headers and len(lfq_cols) < 0.5 * len(raw_lfq_headers):
+            mapped_hdrs = set(lfq_cols.values())
+            unmapped_lfq = [c for c in raw_lfq_headers if c not in mapped_hdrs]
+            if unmapped_lfq:
                 print(
-                    f"[WARN] {experiment} MaxQuant: only {len(lfq_cols)}/{len(raw_lfq_headers)} "
+                    f"[WARN] {experiment} MaxQuant: {len(lfq_cols)}/{len(raw_lfq_headers)} "
                     f"'LFQ intensity ' columns mapped to unique sample IDs "
-                    f"(examples: {raw_lfq_headers[:2]}). Check sample naming regex!"
+                    f"(unmapped examples: {unmapped_lfq[:3]}). Check sample naming regex!"
                 )
             raw_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "Intensity", valid_samples))}
             id_cols = {s: c for c in headers if (s := extract_mq_sample_id(c, "Identification type", valid_samples))}
@@ -1425,6 +1405,11 @@ def parse_raw_maxquant(
     search_tokens = {target_gene} | target_accessions | linked_prot_ids | {p["Peptide_Sequence"] for p in pep_records if len(p["Peptide_Sequence"]) >= 5}
     ev_sample_msms: dict[str, set[str]] = defaultdict(set)
     ev_sample_mbr: dict[str, set[str]] = defaultdict(set)
+    ev_msms_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    ev_mbr_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    ev_min_pep_by_pep: dict[str, float] = {}
+    unmapped_ev_rows = 0
+    unmapped_ms_rows = 0
 
     if not skip_psm_scan:
         ev_file = txt_dir / "evidence.txt"
@@ -1452,18 +1437,26 @@ def parse_raw_maxquant(
                 if not p_clean:
                     continue
                 ev_by_pep[p_clean].append(row)
-                samp = extract_mq_value_sample_id(
-                    row.get("Experiment", "") or row.get("Raw file", ""), valid_samples
+                pv = _to_float(row.get("PEP"))
+                if pv is not None:
+                    ev_min_pep_by_pep[p_clean] = min(ev_min_pep_by_pep[p_clean], pv) if p_clean in ev_min_pep_by_pep else pv
+                samp = (
+                    extract_mq_value_sample_id(row.get("Experiment", ""), valid_samples)
+                    or extract_mq_value_sample_id(row.get("Raw file", ""), valid_samples)
                 )
                 t_val = str(row.get("Type", "")).upper()
                 if samp:
                     if "MSMS" in t_val or (_to_int(row.get("MS/MS count")) or 0) > 0:
                         ev_sample_msms[samp].add(p_clean)
+                        ev_msms_samps_by_pep[p_clean].add(samp)
                     elif "MATCH" in t_val:
                         ev_sample_mbr[samp].add(p_clean)
+                        ev_mbr_samps_by_pep[p_clean].add(samp)
+                else:
+                    unmapped_ev_rows += 1
 
             for p_clean, rows in sorted(ev_by_pep.items()):
-                evidence_summary.append(_summarize_mq_evidence(experiment, engine, p_clean, rows))
+                evidence_summary.append(_summarize_mq_evidence(experiment, engine, p_clean, rows, annot_map=annot_map))
 
         msms_file = txt_dir / "msms.txt"
         if msms_file.exists():
@@ -1487,10 +1480,29 @@ def parse_raw_maxquant(
                 if not matched:
                     continue
                 p_clean = strip_peptide_mods(row.get("Sequence", ""))
-                if p_clean:
-                    ms_by_pep[p_clean].append(row)
+                if not p_clean:
+                    continue
+                ms_by_pep[p_clean].append(row)
+                pv = _to_float(row.get("PEP"))
+                if pv is not None:
+                    ev_min_pep_by_pep[p_clean] = min(ev_min_pep_by_pep[p_clean], pv) if p_clean in ev_min_pep_by_pep else pv
+                samp = (
+                    extract_mq_value_sample_id(row.get("Experiment", ""), valid_samples)
+                    or extract_mq_value_sample_id(row.get("Raw file", ""), valid_samples)
+                )
+                if samp:
+                    ev_sample_msms[samp].add(p_clean)
+                    ev_msms_samps_by_pep[p_clean].add(samp)
+                else:
+                    unmapped_ms_rows += 1
             for p_clean, rows in sorted(ms_by_pep.items()):
-                evidence_summary.append(_summarize_mq_msms(experiment, engine, p_clean, rows))
+                evidence_summary.append(_summarize_mq_msms(experiment, engine, p_clean, rows, annot_map=annot_map))
+
+        if unmapped_ev_rows or unmapped_ms_rows:
+            print(
+                f"[WARN] {experiment} MaxQuant: failed to map {unmapped_ev_rows} evidence.txt "
+                f"and {unmapped_ms_rows} msms.txt target row(s) to sample IDs."
+            )
 
     # Merge evidence MS/MS & MBR flags into sample maps
     for s, seqs in ev_sample_msms.items():
@@ -1499,6 +1511,25 @@ def parse_raw_maxquant(
     for s, seqs in ev_sample_mbr.items():
         pep_mbr_by_samp[s].update(seqs - pep_msms_by_samp.get(s, set()))
         pep_seq_by_samp[s].update(seqs)
+
+    # Reconcile evidence/msms sample flags and PEP directly into pep_records
+    for pr in pep_records:
+        seq = pr["Peptide_Sequence"]
+        hits = pr["sample_hits"]
+        for s in ev_msms_samps_by_pep.get(seq, ()):
+            if s in hits:
+                hits[s]["msms"] = True
+                hits[s]["mbr"] = False
+            else:
+                hits[s] = {"raw": None, "lfq": None, "msms": True, "mbr": False, "msms_count": 0}
+        for s in ev_mbr_samps_by_pep.get(seq, ()):
+            if s in hits:
+                if not hits[s].get("msms"):
+                    hits[s]["mbr"] = True
+            else:
+                hits[s] = {"raw": None, "lfq": None, "msms": False, "mbr": True, "msms_count": 0}
+        if pr.get("PEP_or_Expect") is None and seq in ev_min_pep_by_pep:
+            pr["PEP_or_Expect"] = ev_min_pep_by_pep[seq]
 
     # Reconcile protein-level direct MS/MS flags with peptide-level evidence
     per_sample_state = _build_per_sample_state(
@@ -1533,10 +1564,32 @@ def parse_raw_maxquant(
     }
 
 
-def _summarize_mq_evidence(experiment: str, engine: str, pep_seq: str, rows: list[dict[str, str]]) -> dict[str, Any]:
+def _summarize_mq_evidence(
+    experiment: str,
+    engine: str,
+    pep_seq: str,
+    rows: list[dict[str, str]],
+    annot_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     types = [str(r.get("Type", "")).upper() for r in rows]
     n_msms = sum(1 for t, r in zip(types, rows) if "MSMS" in t or (_to_int(r.get("MS/MS count")) or 0) > 0)
     n_mbr = sum(1 for t, r in zip(types, rows) if "MATCH" in t and "MSMS" not in t)
+    valid_samples = set(annot_map.keys()) if annot_map else None
+    msms_samps: set[str] = set()
+    mbr_samps: set[str] = set()
+    if annot_map:
+        for t, r in zip(types, rows):
+            s = (
+                extract_mq_value_sample_id(r.get("Experiment", ""), valid_samples)
+                or extract_mq_value_sample_id(r.get("Raw file", ""), valid_samples)
+            )
+            if not s or s in EXCLUDED_SAMPLES or annot_map[s]["is_lb"]:
+                continue
+            if "MSMS" in t or (_to_int(r.get("MS/MS count")) or 0) > 0:
+                msms_samps.add(s)
+            elif "MATCH" in t and "MSMS" not in t:
+                mbr_samps.add(s)
+        mbr_samps -= msms_samps
     scores = [v for r in rows if (v := _to_float(r.get("Score"))) is not None]
     dscores = [v for r in rows if (v := _to_float(r.get("Delta score"))) is not None]
     peps = [v for r in rows if (v := _to_float(r.get("PEP"))) is not None]
@@ -1558,6 +1611,8 @@ def _summarize_mq_evidence(experiment: str, engine: str, pep_seq: str, rows: lis
         "N_Records": len(rows),
         "N_Direct_MSMS": n_msms,
         "N_MBR_Matches": n_mbr,
+        "N_Unique_Analyzed_MSMS_Samples": len(msms_samps) if annot_map is not None else None,
+        "N_Unique_Analyzed_MBR_Only_Samples": len(mbr_samps) if annot_map is not None else None,
         "Charges": ";".join(charges) if charges else "-",
         "Modifications_Top": "; ".join(f"{k}({v})" for k, v in mods.most_common(4)) if mods else "-",
         "Median_Score": _round_or_none(statistics.median(scores), 2) if scores else None,
@@ -1577,7 +1632,23 @@ def _summarize_mq_evidence(experiment: str, engine: str, pep_seq: str, rows: lis
     }
 
 
-def _summarize_mq_msms(experiment: str, engine: str, pep_seq: str, rows: list[dict[str, str]]) -> dict[str, Any]:
+def _summarize_mq_msms(
+    experiment: str,
+    engine: str,
+    pep_seq: str,
+    rows: list[dict[str, str]],
+    annot_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    valid_samples = set(annot_map.keys()) if annot_map else None
+    msms_samps: set[str] = set()
+    if annot_map:
+        for r in rows:
+            s = (
+                extract_mq_value_sample_id(r.get("Experiment", ""), valid_samples)
+                or extract_mq_value_sample_id(r.get("Raw file", ""), valid_samples)
+            )
+            if s and s not in EXCLUDED_SAMPLES and not annot_map[s]["is_lb"]:
+                msms_samps.add(s)
     scores = [v for r in rows if (v := _to_float(r.get("Score"))) is not None]
     dscores = [v for r in rows if (v := _to_float(r.get("Delta score"))) is not None]
     peps = [v for r in rows if (v := _to_float(r.get("PEP"))) is not None]
@@ -1595,6 +1666,8 @@ def _summarize_mq_msms(experiment: str, engine: str, pep_seq: str, rows: list[di
         "N_Records": len(rows),
         "N_Direct_MSMS": len(rows),
         "N_MBR_Matches": 0,
+        "N_Unique_Analyzed_MSMS_Samples": len(msms_samps) if annot_map is not None else None,
+        "N_Unique_Analyzed_MBR_Only_Samples": 0 if annot_map is not None else None,
         "Charges": ";".join(charges) if charges else "-",
         "Modifications_Top": "-",
         "Median_Score": _round_or_none(statistics.median(scores), 2) if scores else None,
@@ -1933,6 +2006,12 @@ def parse_raw_fragpipe(
     # Streaming scan of combined_ion.tsv & per-sample psm.tsv
     evidence_summary: list[dict[str, Any]] = []
     search_tokens = {target_gene} | target_accessions | linked_prot_ids | {p["Peptide_Sequence"] for p in pep_records if len(p["Peptide_Sequence"]) >= 5}
+    ion_msms_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    ion_mbr_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    psm_msms_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    psm_max_prob: dict[str, float] = {}
+    psm_min_expect: dict[str, float] = {}
+
     if not skip_psm_scan:
         ion_file = fp_dir / "combined_ion.tsv"
         if ion_file.exists():
@@ -1960,9 +2039,12 @@ def parse_raw_fragpipe(
                         if _is_msms_label_fp(mt_txt):
                             pep_msms_by_samp[s].add(p_clean)
                             pep_seq_by_samp[s].add(p_clean)
-                        elif _is_mbr_label_fp(mt_txt) and p_clean not in pep_msms_by_samp.get(s, set()):
-                            pep_mbr_by_samp[s].add(p_clean)
+                            ion_msms_samps_by_pep[p_clean].add(s)
+                        elif _is_mbr_label_fp(mt_txt):
+                            if p_clean not in pep_msms_by_samp.get(s, set()):
+                                pep_mbr_by_samp[s].add(p_clean)
                             pep_seq_by_samp[s].add(p_clean)
+                            ion_mbr_samps_by_pep[p_clean].add(s)
             for p_clean, rows in sorted(by_pep_ion.items()):
                 n_msms = sum(1 for r in rows for c in mt_ion_cols.values() if _is_msms_label_fp(r.get(c, "")))
                 n_mbr = sum(1 for r in rows for c in mt_ion_cols.values() if _is_mbr_label_fp(r.get(c, "")) and not _is_msms_label_fp(r.get(c, "")))
@@ -2022,8 +2104,15 @@ def parse_raw_fragpipe(
                 if samp:
                     pep_msms_by_samp[samp].add(p_clean)
                     pep_seq_by_samp[samp].add(p_clean)
+                    psm_msms_samps_by_pep[p_clean].add(samp)
 
-        psm_max_prob: dict[str, float] = {}
+        def _extract_psm_prob(r: dict[str, str]) -> float | None:
+            for pcol in ("Probability", "PeptideProphet Probability", "Max Probability"):
+                val = _to_float(r.get(pcol))
+                if val is not None:
+                    return val
+            return None
+
         for p_clean, rows in sorted(psm_by_pep.items()):
             hyps = [v for r in rows if (v := _to_float(r.get("Hyperscore"))) is not None]
             dhyps = [
@@ -2032,9 +2121,11 @@ def parse_raw_fragpipe(
                 and (nx := _to_float(r.get("Nextscore"))) is not None
             ]
             exps = [v for r in rows if (v := _to_float(r.get("Expectation"))) is not None]
-            probs = [v for r in rows if (v := _to_float(r.get("Probability") or r.get("PeptideProphet Probability"))) is not None]
+            probs = [v for r in rows if (v := _extract_psm_prob(r)) is not None]
             if probs:
                 psm_max_prob[p_clean] = max(probs)
+            if exps:
+                psm_min_expect[p_clean] = min(exps)
             dmass = [abs(v) for r in rows if (v := _to_float(r.get("Delta Mass"))) is not None]
             rts = [v for r in rows if (v := _to_float(r.get("Retention"))) is not None]
             ims = [v for r in rows if (v := _to_float(r.get("Ion Mobility"))) is not None]
@@ -2066,19 +2157,37 @@ def parse_raw_fragpipe(
                 "Median_Int_Cov_Pct": None,
             })
 
-        # Backfill peptide-level probability from psm.tsv when combined_peptide.tsv omits it
-        if psm_max_prob:
-            for pr in pep_records:
-                if pr.get("Score_or_Prob") is None and pr["Peptide_Sequence"] in psm_max_prob:
-                    pr["Score_or_Prob"] = round(psm_max_prob[pr["Peptide_Sequence"]], 4)
+    # Reconcile combined_ion.tsv / psm.tsv sample flags, probability, and expectation into pep_records
+    for pr in pep_records:
+        seq = pr["Peptide_Sequence"]
+        hits = pr["sample_hits"]
+        msms_samps = ion_msms_samps_by_pep.get(seq, set()) | psm_msms_samps_by_pep.get(seq, set())
+        for s in msms_samps:
+            if s in hits:
+                hits[s]["msms"] = True
+                hits[s]["mbr"] = False
+            else:
+                hits[s] = {"raw": None, "lfq": None, "msms": True, "mbr": False, "msms_count": 0}
+        for s in ion_mbr_samps_by_pep.get(seq, ()):
+            if s in hits:
+                if not hits[s].get("msms"):
+                    hits[s]["mbr"] = True
+            else:
+                hits[s] = {"raw": None, "lfq": None, "msms": False, "mbr": True, "msms_count": 0}
+        if pr.get("Score_or_Prob") is None and seq in psm_max_prob:
+            pr["Score_or_Prob"] = round(psm_max_prob[seq], 4)
+        if pr.get("PEP_or_Expect") is None and seq in psm_min_expect:
+            pr["PEP_or_Expect"] = psm_min_expect[seq]
 
-    # Reconcile MBR flag from peptide table to protein level
-    for s, mbr_seqs in pep_mbr_by_samp.items():
-        if mbr_seqs and not pep_msms_by_samp.get(s):
-            prot_mbr_flag_by_samp[s] = True
+    # Reconcile MBR/MSMS flags from peptide table to protein level (MS/MS takes precedence)
     for s, msms_seqs in pep_msms_by_samp.items():
         if msms_seqs:
             prot_msms_flag_by_samp[s] = True
+            if s in pep_mbr_by_samp:
+                pep_mbr_by_samp[s] -= msms_seqs
+    for s, mbr_seqs in pep_mbr_by_samp.items():
+        if mbr_seqs and not pep_msms_by_samp.get(s):
+            prot_mbr_flag_by_samp[s] = True
 
     per_sample_state = _build_per_sample_state(
         annot_map,
@@ -2892,7 +3001,7 @@ def write_tsv(path: Path, rows: list[dict[str, Any]], columns: list[str] | None 
             if cols:
                 fh.write("\t".join(cols) + "\n")
         return
-    cols = columns or list(rows[0].keys())
+    cols = columns or list(dict.fromkeys(k for r in rows for k in r.keys()))
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=cols, delimiter="\t", extrasaction="ignore")
         writer.writeheader()
@@ -3047,6 +3156,358 @@ def render_markdown_report(
     return md_text
 
 
+# =============================================================================
+# 9B. CONCISE CLINICIAN-FOCUSED SUMMARY TABLES & REPORT
+# =============================================================================
+def _engine_display_name(engine: str) -> str:
+    return {
+        "MaxQuant_MBR": "MaxQuant",
+        "FragPipe_MBR": "FragPipe",
+        "FragPipe_noMBR": "FragPipe (no-MBR)",
+    }.get(engine, engine.replace("_", " "))
+
+
+def _engine_short_label(engine: str) -> str:
+    return {
+        "MaxQuant_MBR": "MQ",
+        "FragPipe_MBR": "FP",
+        "FragPipe_noMBR": "FP no-MBR",
+    }.get(engine, engine)
+
+
+def _format_p_short(p: float | None) -> str:
+    if p is None or (isinstance(p, float) and (math.isnan(p) or math.isinf(p))):
+        return "-"
+    if p < 1e-3:
+        return f"{p:.2e}"
+    if p < 0.01:
+        return f"{p:.4f}"
+    return f"{p:.3f}"
+
+
+def _format_certainty(engine: str, score_or_prob: float | None, pep_or_expect: float | None) -> str:
+    if "MaxQuant" in engine:
+        if pep_or_expect is not None:
+            return f"PEP = {_fmt(pep_or_expect, 4)}"
+        if score_or_prob is not None:
+            return f"Score = {_fmt(score_or_prob, 1)}"
+        return "-"
+    parts = []
+    if score_or_prob is not None:
+        parts.append(f"Prob = {_fmt(score_or_prob, 4)}")
+    if pep_or_expect is not None:
+        parts.append(f"E = {_fmt(pep_or_expect, 4)}")
+    return f"{parts[0]} ({parts[1]})" if len(parts) == 2 else (parts[0] if parts else "-")
+
+
+def _plain_english_verdict(verdict: dict[str, str]) -> tuple[str, str]:
+    det_map = {
+        "CONFIRMED PRESENT": "Confirmed present across experiments",
+        "MODERATE / PARTIAL EVIDENCE": "Partial / moderate peptide evidence",
+        "NOT DETECTED": "Not detected",
+        "LOW-CONFIDENCE OR ARTIFACT": "Low-confidence or artifact",
+    }
+    det_txt = det_map.get(verdict["detection_verdict"], verdict["detection_verdict"])
+    raw_enr = verdict["enrichment_verdict"]
+    if raw_enr == "ROBUST GALD ENRICHMENT":
+        enr_txt = "Consistently enriched in GALD (>=2 independent experiments in both engines)"
+    elif raw_enr == "NOT GALD-ENRICHED":
+        enr_txt = "Not reproducibly enriched in GALD (<2 independent experiments in either engine)"
+    else:
+        enr_txt = (
+            raw_enr.replace("FRAGILE OR ENGINE-DISCORDANT", "Not consistently enriched across engines")
+            .replace("MQ ", "MaxQuant ")
+            .replace("FP ", "FragPipe ")
+        )
+    return det_txt, enr_txt
+
+
+def _is_canonical_clean_pep(row: dict[str, Any]) -> bool:
+    return (
+        not row.get("Contaminant_Flag")
+        and not row.get("Reverse_Flag")
+        and row.get("In_Reference") is not False
+    )
+
+
+def _build_clinical_tables(
+    datasets: list[dict[str, Any]],
+    pg_rows: list[dict[str, Any]],
+    cov_rows: list[dict[str, Any]],
+    pep_rows: list[dict[str, Any]],
+    fisher_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    cov_by_key = {(r["Experiment"], r["Engine"]): r for r in cov_rows}
+
+    # Table 1: Protein detection, coverage & IP3 negative controls
+    summary_rows: list[dict[str, str]] = []
+    for ds in datasets:
+        exp, eng = ds["experiment"], ds["engine"]
+        ds_peps = [r for r in pep_rows if r["Experiment"] == exp and r["Engine"] == eng and _is_canonical_clean_pep(r)]
+        n_mapped = len({r["Peptide_Sequence"] for r in ds_peps if r.get("Peptide_Sequence")})
+        cov_r = cov_by_key.get((exp, eng), {})
+        cov_val = cov_r.get("Coverage_Pct_All")
+        cov_str = f"{cov_val:.1f}%" if cov_val is not None else "-"
+
+        ds_pg = [r for r in pg_rows if r["Experiment"] == exp and r["Engine"] == eng]
+        clean_pg = [r for r in ds_pg if not r.get("Contaminant_Flag") and not r.get("Reverse_Flag") and not r.get("SiteOnly_Flag")]
+        use_pg = clean_pg or ds_pg
+        if not use_pg:
+            prot_cert = "Not in protein table"
+        elif "MaxQuant" in eng:
+            qvals = [r["Q_Value"] for r in use_pg if r.get("Q_Value") is not None]
+            scores = [r["Score_or_Prob"] for r in use_pg if r.get("Score_or_Prob") is not None]
+            if qvals:
+                prot_cert = f"Q = {_fmt(min(qvals), 4)}"
+            elif scores:
+                prot_cert = f"Score = {_fmt(max(scores), 1)}"
+            else:
+                prot_cert = "-"
+        else:
+            probs = [r["Score_or_Prob"] for r in use_pg if r.get("Score_or_Prob") is not None]
+            prot_cert = f"Prob = {_fmt(max(probs), 4)}" if probs else "-"
+
+        if exp == "IP3":
+            lb_sts = [st for st in ds["per_sample_state"].values() if not st["excluded"] and st["is_lb"]]
+            n_lb = len(lb_sts)
+            if n_lb > 0:
+                n_lfq = sum(1 for st in lb_sts if st["prot_lfq_pos"])
+                if ds["source_mode"] == "Raw":
+                    n_msms = sum(1 for st in lb_sts if st["has_direct_msms"])
+                    neg_ctrl_str = f"{n_lfq}/{n_lb} LFQ, {n_msms}/{n_lb} MS/MS"
+                else:
+                    neg_ctrl_str = f"{n_lfq}/{n_lb} LFQ"
+            else:
+                neg_ctrl_str = "-"
+        else:
+            neg_ctrl_str = "-"
+
+        summary_rows.append({
+            "Experiment": exp,
+            "Engine": _engine_display_name(eng),
+            "Mapped_Peptides": str(n_mapped),
+            "Coverage_Pct": cov_str,
+            "Protein_Certainty": prot_cert,
+            "IP3_Neg_Controls": neg_ctrl_str,
+        })
+
+    # Table 2: Cohort presence — Pipeline LFQ vs. Raw Intensity vs. Direct MS/MS
+    comp_labels = {
+        "IP1": "IP1 (GALD vs. unaff. mothers)",
+        "IP2": "IP2 (GALD vs. GALD spouses)",
+        "IP3_mother": "IP3_mother (GALD vs. unaff. mothers)",
+        "IP3_spouse": "IP3_spouse (GALD vs. GALD spouses)",
+        "IP3_Paired_GALD_Liv_vs_LB": "IP3 paired GALD (liver vs. neg. ctrl)",
+        "IP3_Paired_NonGALD_Liv_vs_LB": "IP3 paired non-GALD (liver vs. neg. ctrl)",
+    }
+    grouped_fisher: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for r in fisher_rows:
+        if r["Tier"] == "Tier4_MultiPeptide_ge2":
+            continue
+        key = (r["Comparison"], r["Engine"])
+        grouped_fisher.setdefault(key, {})[r["Tier"]] = r
+
+    def _fmt_tier_cell(row: dict[str, Any] | None) -> str:
+        if not row or row.get("Case_Pos") == "-":
+            return "-"
+        is_paired = row["Comparison"].startswith("IP3_Paired_")
+        p_val = row["P_TwoSided"] if is_paired else row["P_OneSided_Greater"]
+        star = " *" if (p_val is not None and p_val < 0.05) else ""
+        return f"{row['Case_Pos']}/{row['Case_N']} vs. {row['Ctrl_Pos']}/{row['Ctrl_N']} (p={_format_p_short(p_val)}){star}"
+
+    cohort_rows: list[dict[str, str]] = []
+    for (comp, eng), tier_map in grouped_fisher.items():
+        cohort_rows.append({
+            "Comparison": comp_labels.get(comp, comp),
+            "Engine": _engine_display_name(eng),
+            "LFQ_Pipeline": _fmt_tier_cell(tier_map.get("Tier1_Protein_LFQ_gt0")),
+            "Raw_Intensity": _fmt_tier_cell(tier_map.get("Tier2_Protein_RawInt_gt0")),
+            "Direct_MSMS_Only": _fmt_tier_cell(tier_map.get("Tier3_Direct_MSMS_Only")),
+        })
+
+    # Table 3: Relevant clean canonical mapped peptides & identification certainty
+    peptide_display_rows: list[dict[str, str]] = []
+    excluded_peps: list[dict[str, Any]] = []
+    mq_clean: set[str] = set()
+    fp_clean: set[str] = set()
+    for r in pep_rows:
+        if not _is_canonical_clean_pep(r):
+            excluded_peps.append(r)
+            continue
+        seq = r["Peptide_Sequence"]
+        if "MaxQuant" in r["Engine"]:
+            mq_clean.add(seq)
+        elif "FragPipe" in r["Engine"]:
+            fp_clean.add(seq)
+        peptide_display_rows.append({
+            "Experiment": r["Experiment"],
+            "Engine": _engine_display_name(r["Engine"]),
+            "Peptide": seq,
+            "Region_AA": str(r.get("Coords_Ref") or "-"),
+            "Certainty": _format_certainty(r["Engine"], r.get("Score_or_Prob"), r.get("PEP_or_Expect")),
+            "GALD": str(r.get("GALD_Det") or "-"),
+            "Control": str(r.get("Ctrl_Det") or "-"),
+            "Direct_MSMS_Samples": str(r.get("Direct_MSMS_Samples", 0)),
+            "MBR_Only_Samples": str(r.get("MBR_Only_Samples", 0)),
+        })
+
+    shared_peps = sorted(mq_clean & fp_clean)
+    return {
+        "summary_rows": summary_rows,
+        "cohort_rows": cohort_rows,
+        "peptide_display_rows": peptide_display_rows,
+        "excluded_peps": excluded_peps,
+        "shared_peps": shared_peps,
+        "n_mq_clean": len(mq_clean),
+        "n_fp_clean": len(fp_clean),
+    }
+
+
+def _ascii_table(rows: list[dict[str, str]], cols: list[tuple[str, str]]) -> str:
+    if not rows:
+        return "  (no entries)"
+    widths = [
+        max(len(label), max(len(str(r.get(key, "-"))) for r in rows))
+        for key, label in cols
+    ]
+    header = "  " + " | ".join(label.ljust(w) for (_, label), w in zip(cols, widths))
+    sep = "  " + "-+-".join("-" * w for w in widths)
+    body = [
+        "  " + " | ".join(str(r.get(key, "-")).ljust(w) for (key, _), w in zip(cols, widths))
+        for r in rows
+    ]
+    return "\n".join([header, sep] + body)
+
+
+def render_clinical_markdown_report(
+    out_path: Path,
+    target_gene: str,
+    ref_acc: str,
+    ref_len: int,
+    tables: dict[str, Any],
+    verdict: dict[str, str],
+    used_fallback: bool = False,
+) -> str:
+    det_txt, enr_txt = _plain_english_verdict(verdict)
+    ref_tag = f" (`{ref_acc}`, {ref_len} aa)" if ref_acc and ref_len else ""
+    lines: list[str] = [
+        f"# Clinical Peptide-Level Summary: `{target_gene}`{ref_tag}",
+        "",
+        f"- **Protein presence:** {det_txt}",
+        f"- **GALD specificity:** {enr_txt}",
+    ]
+    if used_fallback:
+        lines.append("- **Note:** One or more runs used cached `.pkl` tables because raw engine files were unavailable (direct MS/MS vs. MBR attribution unavailable for those runs).")
+    lines.extend([
+        "",
+        "### How to read these numbers",
+        "- **MaxQuant `PEP` (Posterior Error Probability):** probability that a peptide match is incorrect (lower = more certain; e.g., `< 0.01` is high confidence).",
+        "- **FragPipe `Prob` / `E`:** PeptideProphet probability that a peptide match is correct (`0–1`, higher = more certain) and Expectation value (lower = more certain).",
+        "- **Pipeline LFQ vs. Raw Intensity vs. Direct MS/MS:** LFQ shows normalized abundances retained by the main pipeline; Raw Intensity and Direct MS/MS reveal whether absences reflect genuine non-detection or MaxLFQ quantification dropouts.",
+        "",
+        "## Table 1. Protein Detection, Coverage & Negative Controls",
+        "",
+        _md_table(tables["summary_rows"], [
+            "Experiment", "Engine", "Mapped_Peptides", "Coverage_Pct", "Protein_Certainty", "IP3_Neg_Controls",
+        ]),
+        "## Table 2. Cohort Presence (Exact Unique Samples, `sample_14` & `sample_56` Excluded)",
+        "",
+        "_Values show `k/n` unique samples positive in GALD vs. control (or liver lysate vs. paired negative controls). `*` marks `p < 0.05` (one-sided Fisher's exact test for GALD vs. control; two-sided exact McNemar test for paired IP3 liver vs. negative controls)._",
+        "",
+        _md_table(tables["cohort_rows"], [
+            "Comparison", "Engine", "LFQ_Pipeline", "Raw_Intensity", "Direct_MSMS_Only",
+        ]),
+        "## Table 3. Mapped Peptides & Identification Certainty",
+        "",
+        _md_table(tables["peptide_display_rows"], [
+            "Experiment", "Engine", "Peptide", "Region_AA", "Certainty",
+            "GALD", "Control", "Direct_MSMS_Samples", "MBR_Only_Samples",
+        ]),
+    ])
+    shared = tables["shared_peps"]
+    shared_txt = f" (`{', '.join(shared)}`)" if shared else ""
+    lines.append(
+        f"**Cross-engine peptide overlap:** MaxQuant = {tables['n_mq_clean']} clean mapped peptide(s), "
+        f"FragPipe = {tables['n_fp_clean']}, Shared = {len(shared)}{shared_txt}."
+    )
+    if tables["excluded_peps"]:
+        ex_list = sorted({f"{r['Peptide_Sequence']} ({r['Experiment']} {_engine_display_name(r['Engine'])})" for r in tables["excluded_peps"]})
+        lines.append(f"\n**Unmapped / flagged peptides excluded from Table 3:** {', '.join(ex_list)}.")
+    lines.append("\n_Excluded outlier samples (`sample_14` and paired IP3 negative control `sample_56`) were omitted from all counts and p-values._\n")
+
+    md_text = "\n".join(lines)
+    out_path.write_text(md_text, encoding="utf-8")
+    return md_text
+
+
+def print_clinical_stdout(
+    target_gene: str,
+    ref_acc: str,
+    ref_len: int,
+    tables: dict[str, Any],
+    verdict: dict[str, str],
+    summary_path: Path,
+    fig_base: Path | None,
+    full_tsv_written: bool,
+) -> None:
+    det_txt, enr_txt = _plain_english_verdict(verdict)
+    ref_tag = f" ({ref_acc}, {ref_len} aa)" if ref_acc and ref_len else ""
+    print("\n" + "=" * 92)
+    print(f"{target_gene} — Clinical Peptide & Protein Summary{ref_tag}")
+    print("=" * 92)
+    print(f"  Protein presence : {det_txt}")
+    print(f"  GALD specificity : {enr_txt}")
+
+    print("\n1. Protein Detection, Coverage & IP3 Negative Controls")
+    print(_ascii_table(tables["summary_rows"], [
+        ("Experiment", "Run"),
+        ("Engine", "Engine"),
+        ("Mapped_Peptides", "Peptides"),
+        ("Coverage_Pct", "Coverage"),
+        ("Protein_Certainty", "Protein certainty"),
+        ("IP3_Neg_Controls", "IP3 neg. controls"),
+    ]))
+
+    print("\n2. Cohort Presence — Unique Analyzed Samples (sample_14 / sample_56 excluded; * p < 0.05)")
+    print(_ascii_table(tables["cohort_rows"], [
+        ("Comparison", "Comparison"),
+        ("Engine", "Engine"),
+        ("LFQ_Pipeline", "Pipeline LFQ"),
+        ("Raw_Intensity", "Raw intensity"),
+        ("Direct_MSMS_Only", "Direct MS/MS only"),
+    ]))
+
+    print("\n3. Mapped Peptides & Identification Certainty (unique samples)")
+    print(_ascii_table(tables["peptide_display_rows"], [
+        ("Experiment", "Run"),
+        ("Engine", "Engine"),
+        ("Peptide", "Peptide"),
+        ("Region_AA", "aa"),
+        ("Certainty", "Certainty (PEP / Prob & E)"),
+        ("GALD", "GALD"),
+        ("Control", "Control"),
+        ("Direct_MSMS_Samples", "MS/MS"),
+        ("MBR_Only_Samples", "MBR-only"),
+    ]))
+
+    shared = tables["shared_peps"]
+    shared_txt = f" ({', '.join(shared)})" if shared else ""
+    print(
+        f"\n  Shared peptides  : {len(shared)} across MaxQuant ({tables['n_mq_clean']}) "
+        f"& FragPipe ({tables['n_fp_clean']}){shared_txt}"
+    )
+    if tables["excluded_peps"]:
+        ex_seqs = sorted({r["Peptide_Sequence"] for r in tables["excluded_peps"]})
+        print(f"  Excluded/unmapped: {', '.join(ex_seqs)}")
+    print("  Note             : MaxQuant PEP = error chance (lower is better); FragPipe Prob = confidence (0-1, higher is better).")
+    print("-" * 92)
+    print(f"  Summary saved    : {summary_path}")
+    if fig_base is not None:
+        print(f"  Figure saved     : {fig_base}.pdf / .png")
+    if full_tsv_written:
+        print(f"  Full TSV archive : {summary_path.parent}")
+
+
 def render_diagnostic_figure(
     out_base: Path,
     target_gene: str,
@@ -3057,66 +3518,101 @@ def render_diagnostic_figure(
     cov_rows: list[dict[str, Any]],
     pep_rows: list[dict[str, Any]],
 ) -> bool:
-    """Create compact 4-panel publication-grade forensic summary PDF + 300 DPI PNG."""
+    """Create compact 2-panel clinician-ready peptide & sample-detection figure (PDF + 300 DPI PNG)."""
     if not HAS_MATPLOTLIB or not datasets:
         return False
 
-    fig = plt.figure(figsize=(15.5, 11.0), dpi=150)
-    gs = gridspec.GridSpec(2, 2, height_ratios=[1.1, 1.0], hspace=0.38, wspace=0.28)
+    fig = plt.figure(figsize=(13.0, 5.2), dpi=150)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[1.05, 1.25], wspace=0.30)
     fig.suptitle(
-        f"Forensic Peptide-Level Diagnostic: {target_gene}" + (f" ({ref_acc}, {len(ref_seq)} aa)" if ref_seq else ""),
-        fontsize=14, fontweight="bold", y=0.98,
+        f"{target_gene} Peptide & Sample Detection Summary"
+        + (f" ({ref_acc}, {len(ref_seq)} aa)" if ref_acc and ref_seq else ""),
+        fontsize=13, fontweight="bold", y=0.97,
     )
 
-    # Panel A: Linear sequence & peptide coverage map
+    cov_by_key = {(r["Experiment"], r["Engine"]): r for r in cov_rows}
+
+    # Panel A: Mapped clean canonical peptides along the protein sequence
     ax_a = fig.add_subplot(gs[0, 0])
     if ref_seq:
         ref_len = len(ref_seq)
-        ax_a.barh(0, ref_len, height=0.55, color="#e5e7eb", edgecolor="#9ca3af", lw=0.6)
-        for tp in tryptic_peps:
-            if tp["Observable_MinMax"]:
-                ax_a.barh(0, tp["Length"], left=tp["Start"] - 1, height=0.55, color="#bfdbfe", edgecolor="#3b82f6", lw=0.5)
-        y_labels = ["Tryptic (7-50 aa)"]
-        y_pos = 1
-        for ds in datasets:
-            lbl = f"{ds['experiment']} {ds['engine']}"
-            ds_peps = [p for p in pep_rows if p["Experiment"] == ds["experiment"] and p["Engine"] == ds["engine"]]
-            y_labels.append(lbl)
+        y_labels: list[str] = []
+        used_unknown = False
+        for y_pos, ds in enumerate(datasets):
+            eng_lbl = _engine_display_name(ds["engine"])
+            y_labels.append(f"{ds['experiment']} {eng_lbl}")
+            ax_a.barh(y_pos, ref_len, height=0.52, color="#e5e7eb", edgecolor="#9ca3af", lw=0.6)
+            ds_peps = [
+                p for p in pep_rows
+                if p["Experiment"] == ds["experiment"]
+                and p["Engine"] == ds["engine"]
+                and _is_canonical_clean_pep(p)
+            ]
+            seen_seqs: set[str] = set()
             for p in ds_peps:
-                if "-" not in str(p["Coords_Ref"]):
+                coords = str(p.get("Coords_Ref", ""))
+                if "-" not in coords:
                     continue
-                st_str, en_str = str(p["Coords_Ref"]).split("-", 1)
+                st_str, en_str = coords.split("-", 1)
                 st_i, en_i = int(st_str), int(en_str)
-                color = "#1d4ed8" if p["Direct_MSMS_Samples"] > 0 else ("#f59e0b" if p["MBR_Only_Samples"] > 0 else "#6b7280")
-                ax_a.barh(y_pos, en_i - st_i + 1, left=st_i - 1, height=0.55, color=color, alpha=0.9, edgecolor="white", lw=0.4)
-            y_pos += 1
+                seen_seqs.add(p["Peptide_Sequence"])
+                if p["Direct_MSMS_Samples"] > 0:
+                    color = "#1d4ed8"
+                elif p["MBR_Only_Samples"] > 0:
+                    color = "#d97706"
+                else:
+                    color = "#6b7280"
+                    used_unknown = True
+                ax_a.barh(
+                    y_pos, en_i - st_i + 1, left=st_i - 1, height=0.52,
+                    color=color, alpha=0.92, edgecolor="white", lw=0.5,
+                )
+            cov_val = cov_by_key.get((ds["experiment"], ds["engine"]), {}).get("Coverage_Pct_All")
+            cov_str = f"{cov_val:.1f}%" if cov_val is not None else "-"
+            ax_a.text(
+                ref_len + max(3.0, 0.025 * ref_len), y_pos,
+                f"{len(seen_seqs)} peps ({cov_str})",
+                va="center", ha="left", fontsize=7.5, color="#1f2937",
+            )
         ax_a.set_yticks(range(len(y_labels)))
         ax_a.set_yticklabels(y_labels, fontsize=8)
-        ax_a.set_xlim(0, ref_len + 2)
+        ax_a.set_xlim(0, ref_len * 1.34)
         ax_a.set_xlabel("Amino acid position", fontsize=9)
         ax_a.invert_yaxis()
-        ax_a.legend(handles=[
-            Patch(facecolor="#bfdbfe", edgecolor="#3b82f6", label="Observable tryptic"),
+        handles_a = [
             Patch(facecolor="#1d4ed8", label="Direct MS/MS"),
-            Patch(facecolor="#f59e0b", label="MBR only"),
-            Patch(facecolor="#6b7280", label="PKL / unknown ID type"),
-        ], loc="lower right", fontsize=7, frameon=True)
+            Patch(facecolor="#d97706", label="MBR only"),
+        ]
+        if used_unknown:
+            handles_a.append(Patch(facecolor="#6b7280", label="ID type unavailable"))
+        ax_a.legend(handles=handles_a, loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=len(handles_a), fontsize=7.5, frameon=False)
     else:
-        ax_a.text(0.5, 0.5, "No reference sequence supplied", ha="center", va="center")
-    ax_a.set_title("A. Linear Peptide Coverage Map", fontsize=10, fontweight="bold", loc="left")
+        ax_a.text(0.5, 0.5, "No reference sequence supplied", ha="center", va="center", fontsize=9)
+    ax_a.spines["top"].set_visible(False)
+    ax_a.spines["right"].set_visible(False)
+    ax_a.set_title(f"A. Mapped Peptides Along {target_gene}", fontsize=10, fontweight="bold", loc="left", pad=8)
 
-    # Panel B: Stacked sample-detection breakdown per run / engine / cohort
+    # Panel B: Sample detection rate across cohorts (Direct MS/MS vs. LFQ dropout vs. MBR)
     ax_b = fig.add_subplot(gs[0, 1])
+    cohort_order = [COHORT_GALD, COHORT_NORMAL, COHORT_SPOUSE, COHORT_GALD_LB, COHORT_NORMAL_LB, COHORT_SPOUSE_LB]
+    cohort_short_map = {
+        COHORT_GALD: "GALD",
+        COHORT_NORMAL: "Unaff. mothers",
+        COHORT_SPOUSE: "Spouses",
+        COHORT_GALD_LB: "GALD (neg. ctrl)",
+        COHORT_NORMAL_LB: "Unaff. (neg. ctrl)",
+        COHORT_SPOUSE_LB: "Spouses (neg. ctrl)",
+    }
     bar_labels: list[str] = []
     c_msms_lfq, c_msms_nol, c_mbr_lfq, c_mbr_nol, c_other = [], [], [], [], []
     for ds in datasets:
-        cohorts = sorted({st["cohort"] for st in ds["per_sample_state"].values() if not st["excluded"]})
-        for coh in cohorts:
+        eng_s = _engine_short_label(ds["engine"])
+        for coh in cohort_order:
             sts = [st for st in ds["per_sample_state"].values() if not st["excluded"] and st["cohort"] == coh]
             n_tot = len(sts)
             if n_tot == 0:
                 continue
-            bar_labels.append(f"{ds['experiment']} {ds['engine'].replace('_MBR', '').replace('FragPipe', 'FP').replace('MaxQuant', 'MQ')}\n{coh}")
+            bar_labels.append(f"{ds['experiment']} {eng_s}\n{cohort_short_map.get(coh, coh)}")
             c_msms_lfq.append(100.0 * sum(1 for st in sts if st["evidence_class"] == "Direct MS/MS + LFQ") / n_tot)
             c_msms_nol.append(100.0 * sum(1 for st in sts if st["evidence_class"] == "Direct MS/MS (LFQ=0)") / n_tot)
             c_mbr_lfq.append(100.0 * sum(1 for st in sts if st["evidence_class"] == "MBR only + LFQ") / n_tot)
@@ -3124,79 +3620,29 @@ def render_diagnostic_figure(
             c_other.append(100.0 * sum(1 for st in sts if st["evidence_class"] in ("LFQ positive (ID type unavailable)", "Raw positive (LFQ=0)")) / n_tot)
     x = list(range(len(bar_labels)))
     bottoms = [0.0] * len(x)
-    for vals, color, lab in (
-        (c_msms_lfq, "#1e40af", "Direct MS/MS + LFQ"),
-        (c_msms_nol, "#60a5fa", "Direct MS/MS (LFQ=0)"),
-        (c_mbr_lfq, "#d97706", "MBR only + LFQ"),
-        (c_mbr_nol, "#fcd34d", "MBR only (LFQ=0)"),
-        (c_other, "#6b7280", "LFQ/Raw pos (ID type unavail.)"),
-    ):
+    series = [
+        (c_msms_lfq, "#1e40af", "Direct MS/MS (LFQ > 0)"),
+        (c_msms_nol, "#60a5fa", "Direct MS/MS (LFQ = 0, dropped by MaxLFQ)"),
+        (c_mbr_lfq, "#f59e0b", "MBR only (LFQ > 0)"),
+        (c_mbr_nol, "#fde68a", "MBR only (LFQ = 0)"),
+    ]
+    if any(v > 0 for v in c_other):
+        series.append((c_other, "#9ca3af", "LFQ/Raw pos (ID type unavail.)"))
+    for vals, color, lab in series:
         ax_b.bar(x, vals, bottom=bottoms, color=color, width=0.72, label=lab)
         bottoms = [b + v for b, v in zip(bottoms, vals)]
     ax_b.set_xticks(x)
-    ax_b.set_xticklabels(bar_labels, fontsize=6.5, rotation=55, ha="right")
+    ax_b.set_xticklabels(bar_labels, fontsize=6.5, rotation=52, ha="right")
     ax_b.set_ylim(0, 105)
-    ax_b.set_ylabel("% of samples in cohort", fontsize=9)
-    ax_b.legend(loc="upper right", fontsize=6.5, frameon=True)
-    ax_b.set_title("B. Detection Breakdown: Direct MS/MS vs. MBR", fontsize=10, fontweight="bold", loc="left")
+    ax_b.set_ylabel("% of analyzed samples", fontsize=9)
+    ax_b.yaxis.grid(True, linestyle="--", alpha=0.25, color="#94a3b8")
+    ax_b.set_axisbelow(True)
+    ax_b.spines["top"].set_visible(False)
+    ax_b.spines["right"].set_visible(False)
+    ax_b.legend(loc="upper center", bbox_to_anchor=(0.5, -0.34), ncol=2, fontsize=7.0, frameon=False)
+    ax_b.set_title("B. Sample Detection Rate (Direct MS/MS vs. MBR)", fontsize=10, fontweight="bold", loc="left", pad=8)
 
-    # Panel C: Observed coverage vs size-matched & abundance-matched peer medians/IQR
-    ax_c = fig.add_subplot(gs[1, 0])
-    cx = list(range(len(cov_rows)))
-    c_labels = [f"{r['Experiment']}\n{r['Engine'].replace('FragPipe', 'FP').replace('MaxQuant', 'MQ')}" for r in cov_rows]
-    for i, r in enumerate(cov_rows):
-        p25, med, p75 = r.get("SizePeer_P25_Cov_Pct"), r.get("SizePeer_Median_Cov_Pct"), r.get("SizePeer_P75_Cov_Pct")
-        if p25 is not None and p75 is not None:
-            ax_c.plot([i, i], [p25, p75], color="#94a3b8", lw=6, solid_capstyle="round", label="Size-peer IQR" if i == 0 else "")
-        if med is not None:
-            ax_c.plot([i - 0.16, i + 0.16], [med, med], color="#334155", lw=2, label="Size-peer median" if i == 0 else "")
-        amed = r.get("SizeAbundPeer_Median_Cov_Pct")
-        if amed is not None:
-            ax_c.scatter([i], [amed], marker="D", color="#10b981", s=45, zorder=4, label="Size+abund median" if i == 0 else "")
-        obs = r.get("Coverage_Pct_All")
-        if obs is not None:
-            ax_c.scatter([i], [obs], marker="o", color="#dc2626", s=65, zorder=5, label=f"Observed {target_gene}" if i == 0 else "")
-        if r.get("Theoretical_Observable_Pct_7_50") is not None and i == 0:
-            ax_c.axhline(r["Theoretical_Observable_Pct_7_50"], color="#2563eb", ls="--", lw=1.0, label="Tryptic 7-50 aa ceiling")
-    ax_c.set_xticks(cx)
-    ax_c.set_xticklabels(c_labels, fontsize=7.5)
-    ax_c.set_ylabel("Sequence coverage (%)", fontsize=9)
-    ax_c.set_ylim(0, 100)
-    ax_c.legend(loc="upper right", fontsize=7, frameon=True)
-    ax_c.set_title("C. Coverage vs. Size- & Abundance-Matched Peers", fontsize=10, fontweight="bold", loc="left")
-
-    # Panel D: Unique peptide count per cohort summary heatmap (compact)
-    ax_d = fig.add_subplot(gs[1, 1])
-    ds_labels = [f"{d['experiment']} {d['engine'].replace('FragPipe', 'FP').replace('MaxQuant', 'MQ')}" for d in datasets]
-    all_cohorts = [COHORT_GALD, COHORT_NORMAL, COHORT_SPOUSE, COHORT_GALD_LB, COHORT_NORMAL_LB, COHORT_SPOUSE_LB]
-    present_cohorts = [c for c in all_cohorts if any(st["cohort"] == c and not st["excluded"] for d in datasets for st in d["per_sample_state"].values())]
-    mat = [[0.0 for _ in present_cohorts] for _ in datasets]
-    txt_mat = [["" for _ in present_cohorts] for _ in datasets]
-    for i, d in enumerate(datasets):
-        for j, coh in enumerate(present_cohorts):
-            sts = [st for st in d["per_sample_state"].values() if not st["excluded"] and st["cohort"] == coh]
-            if not sts:
-                txt_mat[i][j] = "-"
-                continue
-            pos = [st for st in sts if st["n_peps_all"] > 0]
-            frac = 100.0 * len(pos) / len(sts)
-            mat[i][j] = frac
-            max_p = max((st["n_peps_all"] for st in pos), default=0)
-            txt_mat[i][j] = f"{len(pos)}/{len(sts)}\n(max {max_p}p)"
-    im = ax_d.imshow(mat, aspect="auto", cmap="YlGnBu", vmin=0, vmax=100)
-    for i in range(len(datasets)):
-        for j in range(len(present_cohorts)):
-            val = mat[i][j]
-            ax_d.text(j, i, txt_mat[i][j], ha="center", va="center", fontsize=6.5, color="white" if val > 55 else "#111827")
-    ax_d.set_xticks(range(len(present_cohorts)))
-    ax_d.set_xticklabels(present_cohorts, fontsize=7.5, rotation=25, ha="right")
-    ax_d.set_yticks(range(len(ds_labels)))
-    ax_d.set_yticklabels(ds_labels, fontsize=7.5)
-    cbar = fig.colorbar(im, ax=ax_d, fraction=0.046, pad=0.04)
-    cbar.set_label("% samples with >=1 peptide", fontsize=8)
-    ax_d.set_title("D. Peptide Presence (k/n) & Max Peptides/Sample", fontsize=10, fontweight="bold", loc="left")
-
-    fig.subplots_adjust(left=0.09, right=0.96, top=0.91, bottom=0.14)
+    fig.subplots_adjust(left=0.11, right=0.97, top=0.86, bottom=0.29)
     fig.savefig(f"{out_base}.pdf", format="pdf")
     fig.savefig(f"{out_base}.png", dpi=300)
     plt.close(fig)
@@ -3213,7 +3659,7 @@ def _flatten_peptide_rows(datasets: list[dict[str, Any]]) -> list[dict[str, Any]
         cohorts = Counter(st["cohort"] for st in state.values() if not st["excluded"])
         n_gald = cohorts.get(COHORT_GALD, 0)
         n_ctrl = cohorts.get(COHORT_NORMAL, 0) + cohorts.get(COHORT_SPOUSE, 0)
-        n_lb = sum(v for k, v in cohorts.items() if "(LB)" in k)
+        n_lb = sum(1 for st in state.values() if not st["excluded"] and st["is_lb"])
         for pr in ds["pep_records"]:
             hits = pr["sample_hits"]
             g_det = sum(1 for s in hits if s in state and not state[s]["excluded"] and not state[s]["is_lb"] and state[s]["group"] == COHORT_GALD)
@@ -3330,7 +3776,6 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
         # MaxQuant (raw first, cache fallback)
         mq_dir = _find_mq_txt_dir(spec["mq_req_id"], args.mq_base)
         if mq_dir is not None:
-            print(f"[INFO] {exp} MaxQuant raw: {mq_dir}")
             datasets.append(parse_raw_maxquant(
                 mq_dir, annot_map, exp, target_gene, target_accs, ref_seq,
                 digest_summary.get("observable_positions"), skip_psm_scan=args.skip_psm_scan,
@@ -3345,10 +3790,9 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
                     entry.get("prot"), entry.get("pep"), annot_map, exp, "MaxQuant_MBR", target_gene, target_accs, ref_seq
                 ))
 
-        # FragPipe IM-MS MBR
+        # FragPipe MBR
         fp_dir = _find_fp_dir([args.fp_base], [spec["fp_subdir"]])
         if fp_dir is not None:
-            print(f"[INFO] {exp} FragPipe MBR raw: {fp_dir}")
             datasets.append(parse_raw_fragpipe(
                 fp_dir, annot_map, exp, "FragPipe_MBR", target_gene, target_accs, ref_seq,
                 skip_psm_scan=args.skip_psm_scan,
@@ -3363,10 +3807,9 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
                     entry.get("prot"), entry.get("pep"), annot_map, exp, "FragPipe_MBR", target_gene, target_accs, ref_seq
                 ))
 
-        # FragPipe IM-MS no-MBR (IP3 required, IP1/IP2 optional)
+        # FragPipe no-MBR (IP3 required, IP1/IP2 optional)
         fp_nm_dir = _find_fp_dir(fp_no_mbr_bases, spec["fp_no_mbr_subdirs"])
         if fp_nm_dir is not None:
-            print(f"[INFO] {exp} FragPipe no-MBR raw: {fp_nm_dir}")
             datasets.append(parse_raw_fragpipe(
                 fp_nm_dir, annot_map, exp, "FragPipe_noMBR", target_gene, target_accs, ref_seq,
                 skip_psm_scan=args.skip_psm_scan,
@@ -3385,54 +3828,51 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
     per_sample_rows, excluded_hits = _collect_per_sample_rows(datasets)
     scorecard, verdict = evaluate_forensic_scorecard(pg_rows, cov_rows, pep_rows, ev_rows, fisher_rows, datasets)
 
-    # Export all 8 TSVs
-    write_tsv(out_dir / f"{target_gene}_01_protein_groups_and_scores.tsv", pg_rows)
-    write_tsv(out_dir / f"{target_gene}_02_coverage_and_expectations.tsv", cov_rows)
-    write_tsv(out_dir / f"{target_gene}_03_tryptic_observability_map.tsv", tryptic_peps)
-    write_tsv(out_dir / f"{target_gene}_04_peptide_inventory.tsv", pep_rows)
-    write_tsv(out_dir / f"{target_gene}_05_evidence_and_psm_details.tsv", ev_rows)
-    write_tsv(out_dir / f"{target_gene}_06_msms_vs_mbr_and_fisher_sensitivity.tsv", fisher_rows)
-    write_tsv(out_dir / f"{target_gene}_07_per_sample_evidence_matrix.tsv", per_sample_rows)
-    write_tsv(out_dir / f"{target_gene}_08_scorecard_verdict.tsv", scorecard)
-
-    # Markdown report
-    report_path = out_dir / f"{target_gene}_Forensic_Report.md"
-    render_markdown_report(
-        report_path, target_gene, ref_acc, ref_source, digest_summary,
-        datasets, pg_rows, cov_rows, pep_rows, ev_rows, fisher_rows, excluded_hits, scorecard, verdict,
+    # Concise clinician-focused summary (default output)
+    tables = _build_clinical_tables(datasets, pg_rows, cov_rows, pep_rows, fisher_rows)
+    used_fallback = any(d["source_mode"] != "Raw" for d in datasets)
+    summary_path = out_dir / f"{target_gene}_Clinical_Summary.md"
+    render_clinical_markdown_report(
+        summary_path, target_gene, ref_acc, len(ref_seq), tables, verdict, used_fallback=used_fallback
     )
 
-    # Diagnostic figure
-    fig_base = out_dir / f"{target_gene}_Forensic_Diagnostic_Summary"
+    # Optional full TSV archive + verbose forensic report
+    full_tsv = bool(getattr(args, "full_tsv", False))
+    if full_tsv:
+        write_tsv(out_dir / f"{target_gene}_01_protein_groups_and_scores.tsv", pg_rows)
+        write_tsv(out_dir / f"{target_gene}_02_coverage_and_expectations.tsv", cov_rows)
+        write_tsv(out_dir / f"{target_gene}_03_tryptic_observability_map.tsv", tryptic_peps)
+        write_tsv(out_dir / f"{target_gene}_04_peptide_inventory.tsv", pep_rows)
+        write_tsv(out_dir / f"{target_gene}_05_evidence_and_psm_details.tsv", ev_rows)
+        write_tsv(out_dir / f"{target_gene}_06_msms_vs_mbr_and_fisher_sensitivity.tsv", fisher_rows)
+        write_tsv(out_dir / f"{target_gene}_07_per_sample_evidence_matrix.tsv", per_sample_rows)
+        write_tsv(out_dir / f"{target_gene}_08_scorecard_verdict.tsv", scorecard)
+        report_path = out_dir / f"{target_gene}_Forensic_Report.md"
+        render_markdown_report(
+            report_path, target_gene, ref_acc, ref_source, digest_summary,
+            datasets, pg_rows, cov_rows, pep_rows, ev_rows, fisher_rows, excluded_hits, scorecard, verdict,
+        )
+
+    # Compact 2-panel clinician-ready figure
+    fig_base = out_dir / f"{target_gene}_Peptide_Evidence"
     made_fig = False
     if not args.no_plots:
         made_fig = render_diagnostic_figure(
             fig_base, target_gene, ref_acc, ref_seq, tryptic_peps, datasets, cov_rows, pep_rows
         )
 
-    # Executive stdout summary
-    print("\n" + "=" * 80)
-    print(f"FORENSIC VERDICT — {target_gene}")
-    print("=" * 80)
-    print(f"  Part A (Detection) : {verdict['detection_verdict']}")
-    print(f"  Part B (Enrichment): {verdict['enrichment_verdict']}")
-    print(f"  Summary            : {verdict['summary_reason']}")
-    print("-" * 80)
-    for sc in scorecard:
-        print(f"  [{sc['Status']:5s}] {sc['Pillar']}: {sc['Quantitative_Evidence']}")
-    print("-" * 80)
-    print(f"  Outputs saved under: {out_dir}")
-    print(f"  Markdown report    : {report_path.name}")
-    if made_fig:
-        print(f"  Diagnostic figure  : {fig_base.name}.pdf / .png")
-    elif not args.no_plots:
-        print("  Diagnostic figure  : skipped (matplotlib unavailable)")
+    print_clinical_stdout(
+        target_gene, ref_acc, len(ref_seq), tables, verdict,
+        summary_path, fig_base if made_fig else None, full_tsv,
+    )
+    if not args.no_plots and not made_fig:
+        print("  Figure skipped   : matplotlib unavailable")
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Forensic peptide-to-protein-group validation pipeline for SKP1 or any --gene."
+        description="Clinician-focused peptide-to-protein validation summary for SKP1 or any --gene."
     )
     parser.add_argument("--gene", type=str, default="SKP1", help="Target gene symbol (default: SKP1)")
     parser.add_argument("--accessions", type=str, default="", help="Comma-separated UniProt accessions (auto-set for SKP1)")
@@ -3447,7 +3887,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-pep-len", type=int, default=7, help="Minimum tryptic peptide length (default: 7)")
     parser.add_argument("--max-pep-len", type=int, default=50, help="Maximum tryptic peptide length (default: 50)")
     parser.add_argument("--skip-psm-scan", action="store_true", help="Skip streaming scan of evidence.txt, msms.txt, combined_ion.tsv, psm.tsv")
-    parser.add_argument("--no-plots", action="store_true", help="Skip PDF/PNG diagnostic figure generation")
+    parser.add_argument("--no-plots", action="store_true", help="Skip PDF/PNG summary figure generation")
+    parser.add_argument("--full-tsv", action="store_true", help="Also export the 8 full bioinformatic TSV tables and verbose forensic report")
     return parser
 
 

@@ -415,15 +415,15 @@ def render_volcano_grid(
     fig, axes = plt.subplots(
         nrows=2,
         ncols=4,
-        figsize=(18.5, 9.2),
-        gridspec_kw={"wspace": 0.19, "hspace": 0.28},
+        figsize=(18.5, 10.2),
+        gridspec_kw={"wspace": 0.19, "hspace": 0.34},
     )
 
     fig.suptitle(
         "Differential Protein Abundance Across IP1–IP3 — MaxQuant vs. FragPipe",
         fontsize=15.5,
         fontweight="bold",
-        y=0.970,
+        y=0.972,
     )
 
     p_label_plain = "p_adj" if use_padj else "p"
@@ -462,7 +462,7 @@ def render_volcano_grid(
     fig.legend(
         handles=legend_handles,
         loc="upper center",
-        bbox_to_anchor=(0.530, 0.928),
+        bbox_to_anchor=(0.530, 0.932),
         ncol=len(legend_handles),
         frameon=False,
         fontsize=9.2,
@@ -575,8 +575,7 @@ def render_volcano_grid(
                 )
 
             ax.tick_params(labelsize=7.8)
-            if row_idx == 1:
-                ax.set_xlabel(r"$\log_2\mathrm{FC}$ (GALD vs. control)", fontsize=9.2, color="#1f2933")
+            ax.set_xlabel(r"$\log_2\mathrm{FC}$ (GALD vs. control)", fontsize=8.8, color="#1f2933", labelpad=3)
             if col_idx == 0:
                 ax.set_ylabel(y_axis_label, fontsize=9.2, color="#1f2933")
                 ax.text(
@@ -592,10 +591,20 @@ def render_volcano_grid(
                     color="#111111",
                 )
 
-            if row_idx == 0:
-                ax.set_title(col_title, fontsize=10.5, fontweight="bold", pad=10)
+            ax.text(
+                0.5,
+                -0.165,
+                col_title,
+                transform=ax.transAxes,
+                ha="center",
+                va="top",
+                fontsize=10.0,
+                fontweight="bold",
+                color="#111111",
+                linespacing=1.15,
+            )
 
-    fig.subplots_adjust(left=0.072, right=0.988, top=0.845, bottom=0.075)
+    fig.subplots_adjust(left=0.072, right=0.988, top=0.885, bottom=0.110)
     return fig
 
 

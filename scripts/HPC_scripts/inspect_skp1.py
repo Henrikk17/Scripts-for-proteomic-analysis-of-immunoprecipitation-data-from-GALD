@@ -1343,13 +1343,15 @@ def parse_raw_maxquant(
                     raw_v = _to_float(row.get(raw_cols[s])) if s in raw_cols else None
                     lfq_v = _to_float(row.get(lfq_cols[s])) if s in lfq_cols else None
                     id_txt = str(row.get(id_cols[s], "")) if s in id_cols else ""
-                    ms_cnt = (
-                        _to_int(row.get(exp_cols[s])) if s in exp_cols
-                        else (_to_int(row.get(msms_cols[s])) if s in msms_cols else None)
-                    )
+                    exp_cnt = _to_int(row.get(exp_cols[s])) if s in exp_cols else None
+                    ms_cnt = _to_int(row.get(msms_cols[s])) if s in msms_cols else None
                     is_msms = _is_msms_label_mq(id_txt) or (ms_cnt is not None and ms_cnt > 0)
                     is_mbr = _is_mbr_label_mq(id_txt) and not is_msms
-                    has_pos = (raw_v is not None and raw_v > 0) or (lfq_v is not None and lfq_v > 0)
+                    has_pos = (
+                        (raw_v is not None and raw_v > 0)
+                        or (lfq_v is not None and lfq_v > 0)
+                        or (exp_cnt is not None and exp_cnt > 0)
+                    )
                     if has_pos or is_msms or is_mbr:
                         sample_hits[s] = {
                             "raw": raw_v if (raw_v and raw_v > 0) else None,
@@ -1411,9 +1413,11 @@ def parse_raw_maxquant(
     unmapped_ev_rows = 0
     unmapped_ms_rows = 0
 
+    ev_loaded = False
     if not skip_psm_scan:
         ev_file = txt_dir / "evidence.txt"
-        if ev_file.exists():
+        ev_loaded = ev_file.exists()
+        if ev_loaded:
             ev_hdrs, ev_rows = stream_filter_tsv(
                 ev_file,
                 search_tokens,
@@ -1498,10 +1502,15 @@ def parse_raw_maxquant(
             for p_clean, rows in sorted(ms_by_pep.items()):
                 evidence_summary.append(_summarize_mq_msms(experiment, engine, p_clean, rows, annot_map=annot_map))
 
-        if unmapped_ev_rows or unmapped_ms_rows:
+        if unmapped_ev_rows:
             print(
                 f"[WARN] {experiment} MaxQuant: failed to map {unmapped_ev_rows} evidence.txt "
-                f"and {unmapped_ms_rows} msms.txt target row(s) to sample IDs."
+                f"target row(s) to sample IDs."
+            )
+        elif unmapped_ms_rows and not ev_loaded:
+            print(
+                f"[WARN] {experiment} MaxQuant: failed to map {unmapped_ms_rows} msms.txt "
+                f"target row(s) to sample IDs."
             )
 
     # Merge evidence MS/MS & MBR flags into sample maps

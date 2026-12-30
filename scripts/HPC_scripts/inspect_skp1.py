@@ -16,7 +16,11 @@ FragPipe PeptideProphet probability and expectation value).
 
 Default outputs (written to <out-dir>/<gene>_diagnostics/):
   <GENE>_Clinical_Summary.md
-  <GENE>_Peptide_Evidence.{pdf,png}  (unless --no-plots)
+  <GENE>_Peptide_Evidence.{pdf,png}              (unless --no-plots)
+  <GENE>_Per_Sample_Peptide_Matrix.md
+  <GENE>_Per_Sample_Peptide_Scores.tsv
+  <GENE>_Per_Sample_Peptide_Matrix.pdf           (unless --no-plots)
+  <GENE>_Per_Sample_Peptide_Matrix_<EXP>.png     (unless --no-plots)
 
 Optional verbose outputs (enabled with --full-tsv):
   <GENE>_01_protein_groups_and_scores.tsv ... <GENE>_08_scorecard_verdict.tsv
@@ -59,14 +63,17 @@ try:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib import gridspec
+    from matplotlib.backends.backend_pdf import PdfPages
     from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
+    from matplotlib.patches import Patch, Rectangle
     HAS_MATPLOTLIB = True
 except ImportError:
     plt = None
     gridspec = None
+    PdfPages = None
     Line2D = None
     Patch = None
+    Rectangle = None
     HAS_MATPLOTLIB = False
 
 try:
@@ -813,55 +820,45 @@ def extract_mq_sample_id(
         return None
 
     cleaned = _strip_plate_slot(rest).strip()
-    cand = None
-    m_samp = re.search(r"sample[_\s-]*(\d+)", cleaned, flags=re.IGNORECASE)
-    if m_samp:
-        cand = f"sample_{int(m_samp.group(1))}"
-    else:
-        m_lead = re.match(r"^0*(\d+)(?:$|[_\s-])", cleaned)
-        if m_lead:
-            cand = f"sample_{int(m_lead.group(1))}"
-        else:
-            m_s = re.search(r"(?<![a-z0-9])_s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
-            if m_s:
-                cand = f"sample_{int(m_s.group(1))}"
-            else:
-                m_any = re.search(r"(\d+)", cleaned)
-                if m_any:
-                    cand = f"sample_{int(m_any.group(1))}"
-
-    if cand is None:
-        return None
-    if valid_samples is not None and cand not in valid_samples:
-        return None
-    return cand
+    patterns = (
+        re.compile(r"sample[_\s-]*(\d+)", flags=re.IGNORECASE),
+        re.compile(r"_s(\d+)(?![0-9-])", flags=re.IGNORECASE),
+        re.compile(r"(?<![a-z0-9])s(\d+)(?![0-9-])", flags=re.IGNORECASE),
+        re.compile(r"^0*(\d+)(?:$|[_\s-])"),
+        re.compile(r"(\d+)"),
+    )
+    for pat in patterns:
+        for m in pat.finditer(cleaned):
+            cand = f"sample_{int(m.group(1))}"
+            if valid_samples is None or cand in valid_samples:
+                return cand
+    return None
 
 
-def extract_mq_value_sample_id(raw_value: str, valid_samples: set[str] | None = None) -> str | None:
-    """Extract 'sample_<N>' from MaxQuant evidence.txt/msms.txt Experiment or Raw file values."""
+def extract_mq_value_sample_id(
+    raw_value: str,
+    valid_samples: set[str] | None = None,
+    allow_trailing_num: bool = False,
+) -> str | None:
+    """Extract 'sample_<N>' from MaxQuant evidence.txt/msms.txt or FragPipe folder/spectrum values."""
     s = str(raw_value).strip()
     if not s or s.lower() in MISSING_TOKENS:
         return None
     cleaned = _strip_plate_slot(s).strip()
-    m_samp = re.search(r"sample[_\s-]*(\d+)", cleaned, flags=re.IGNORECASE)
-    if m_samp:
-        cand = f"sample_{int(m_samp.group(1))}"
-    else:
-        m_lead = re.match(r"^0*(\d+)(?:$|[_\s-])", cleaned)
-        if m_lead:
-            cand = f"sample_{int(m_lead.group(1))}"
-        else:
-            m_s = re.search(r"(?<![a-z0-9])_?s(\d+)(?![0-9-])", cleaned, flags=re.IGNORECASE)
-            if m_s:
-                cand = f"sample_{int(m_s.group(1))}"
-            else:
-                m_exact = re.match(r"^0*(\d+)$", cleaned)
-                cand = f"sample_{int(m_exact.group(1))}" if m_exact else None
-    if cand is None:
-        return None
-    if valid_samples is not None and cand not in valid_samples:
-        return None
-    return cand
+    patterns = [
+        re.compile(r"sample[_\s-]*(\d+)", flags=re.IGNORECASE),
+        re.compile(r"_s(\d+)(?![0-9-])", flags=re.IGNORECASE),
+        re.compile(r"(?<![a-z0-9])s(\d+)(?![0-9-])", flags=re.IGNORECASE),
+        re.compile(r"^0*(\d+)(?:$|[_\s-])"),
+    ]
+    if allow_trailing_num and "." not in cleaned:
+        patterns.append(re.compile(r"(\d+)$"))
+    for pat in patterns:
+        for m in pat.finditer(cleaned):
+            cand = f"sample_{int(m.group(1))}"
+            if valid_samples is None or cand in valid_samples:
+                return cand
+    return None
 
 
 def extract_fp_sample_id(
@@ -1409,6 +1406,8 @@ def parse_raw_maxquant(
     ev_sample_mbr: dict[str, set[str]] = defaultdict(set)
     ev_msms_samps_by_pep: dict[str, set[str]] = defaultdict(set)
     ev_mbr_samps_by_pep: dict[str, set[str]] = defaultdict(set)
+    ev_sample_msms_pep: dict[tuple[str, str], float] = {}
+    ev_sample_mbr_pep: dict[tuple[str, str], float] = {}
     ev_min_pep_by_pep: dict[str, float] = {}
     unmapped_ev_rows = 0
     unmapped_ms_rows = 0
@@ -1450,12 +1449,19 @@ def parse_raw_maxquant(
                 )
                 t_val = str(row.get("Type", "")).upper()
                 if samp:
+                    is_rev_ev = _is_mq_flag_set(row.get("Reverse", ""))
                     if "MSMS" in t_val or (_to_int(row.get("MS/MS count")) or 0) > 0:
                         ev_sample_msms[samp].add(p_clean)
                         ev_msms_samps_by_pep[p_clean].add(samp)
+                        if pv is not None and not is_rev_ev:
+                            key = (p_clean, samp)
+                            ev_sample_msms_pep[key] = min(ev_sample_msms_pep[key], pv) if key in ev_sample_msms_pep else pv
                     elif "MATCH" in t_val:
                         ev_sample_mbr[samp].add(p_clean)
                         ev_mbr_samps_by_pep[p_clean].add(samp)
+                        if pv is not None and not is_rev_ev:
+                            key = (p_clean, samp)
+                            ev_sample_mbr_pep[key] = min(ev_sample_mbr_pep[key], pv) if key in ev_sample_mbr_pep else pv
                 else:
                     unmapped_ev_rows += 1
 
@@ -1497,6 +1503,9 @@ def parse_raw_maxquant(
                 if samp:
                     ev_sample_msms[samp].add(p_clean)
                     ev_msms_samps_by_pep[p_clean].add(samp)
+                    if pv is not None and not _is_mq_flag_set(row.get("Reverse", "")):
+                        key = (p_clean, samp)
+                        ev_sample_msms_pep[key] = min(ev_sample_msms_pep[key], pv) if key in ev_sample_msms_pep else pv
                 else:
                     unmapped_ms_rows += 1
             for p_clean, rows in sorted(ms_by_pep.items()):
@@ -1537,6 +1546,11 @@ def parse_raw_maxquant(
                     hits[s]["mbr"] = True
             else:
                 hits[s] = {"raw": None, "lfq": None, "msms": False, "mbr": True, "msms_count": 0}
+        for s, h in hits.items():
+            h["pep_msms"] = ev_sample_msms_pep.get((seq, s))
+            h["pep_mbr"] = ev_sample_mbr_pep.get((seq, s))
+            h["prob_msms"] = None
+            h["expect_msms"] = None
         if pr.get("PEP_or_Expect") is None and seq in ev_min_pep_by_pep:
             pr["PEP_or_Expect"] = ev_min_pep_by_pep[seq]
 
@@ -2020,6 +2034,16 @@ def parse_raw_fragpipe(
     psm_msms_samps_by_pep: dict[str, set[str]] = defaultdict(set)
     psm_max_prob: dict[str, float] = {}
     psm_min_expect: dict[str, float] = {}
+    psm_sample_max_prob: dict[tuple[str, str], float] = {}
+    psm_sample_min_expect: dict[tuple[str, str], float] = {}
+    unmapped_psm_rows = 0
+
+    def _extract_psm_prob(r: dict[str, str]) -> float | None:
+        for pcol in ("Probability", "PeptideProphet Probability", "Max Probability"):
+            val = _to_float(r.get(pcol))
+            if val is not None:
+                return val
+        return None
 
     if not skip_psm_scan:
         ion_file = fp_dir / "combined_ion.tsv"
@@ -2095,7 +2119,7 @@ def parse_raw_fragpipe(
                 search_tokens,
                 match_cols=["Peptide", "Protein", "Protein ID", "Entry Name", "Gene", "Mapped Genes", "Mapped Proteins"],
             )
-            samp_dir = extract_mq_value_sample_id(pf.parent.name, valid_samples)
+            samp_dir = extract_mq_value_sample_id(pf.parent.name, valid_samples, allow_trailing_num=True)
             for row in p_rows:
                 matched, _ = row_matches_target(
                     row,
@@ -2109,18 +2133,25 @@ def parse_raw_fragpipe(
                 if not p_clean:
                     continue
                 psm_by_pep[p_clean].append(row)
-                samp = samp_dir or extract_mq_value_sample_id(row.get("Spectrum", ""), valid_samples)
+                samp = samp_dir or extract_mq_value_sample_id(row.get("Spectrum", ""), valid_samples, allow_trailing_num=False)
                 if samp:
                     pep_msms_by_samp[samp].add(p_clean)
                     pep_seq_by_samp[samp].add(p_clean)
                     psm_msms_samps_by_pep[p_clean].add(samp)
+                    if not _is_fp_decoy(row):
+                        key = (p_clean, samp)
+                        if (pv := _extract_psm_prob(row)) is not None:
+                            psm_sample_max_prob[key] = max(psm_sample_max_prob[key], pv) if key in psm_sample_max_prob else pv
+                        if (ev := _to_float(row.get("Expectation"))) is not None:
+                            psm_sample_min_expect[key] = min(psm_sample_min_expect[key], ev) if key in psm_sample_min_expect else ev
+                else:
+                    unmapped_psm_rows += 1
 
-        def _extract_psm_prob(r: dict[str, str]) -> float | None:
-            for pcol in ("Probability", "PeptideProphet Probability", "Max Probability"):
-                val = _to_float(r.get(pcol))
-                if val is not None:
-                    return val
-            return None
+        if unmapped_psm_rows:
+            print(
+                f"[WARN] {experiment} {_engine_display_name(engine)}: failed to map {unmapped_psm_rows} "
+                f"psm.tsv target row(s) to sample IDs."
+            )
 
         for p_clean, rows in sorted(psm_by_pep.items()):
             hyps = [v for r in rows if (v := _to_float(r.get("Hyperscore"))) is not None]
@@ -2183,6 +2214,11 @@ def parse_raw_fragpipe(
                     hits[s]["mbr"] = True
             else:
                 hits[s] = {"raw": None, "lfq": None, "msms": False, "mbr": True, "msms_count": 0}
+        for s, h in hits.items():
+            h["prob_msms"] = psm_sample_max_prob.get((seq, s))
+            h["expect_msms"] = psm_sample_min_expect.get((seq, s))
+            h["pep_msms"] = None
+            h["pep_mbr"] = None
         if pr.get("Score_or_Prob") is None and seq in psm_max_prob:
             pr["Score_or_Prob"] = round(psm_max_prob[seq], 4)
         if pr.get("PEP_or_Expect") is None and seq in psm_min_expect:
@@ -2434,7 +2470,15 @@ def parse_pkl_fallback(
                     "PEP_Peer_Pct_LowerBetter": None,
                 }
             by_seq[seq_clean]["sample_hits"][s] = {
-                "raw": v, "lfq": v, "msms": False, "mbr": False, "msms_count": 0
+                "raw": v,
+                "lfq": v,
+                "msms": False,
+                "mbr": False,
+                "msms_count": 0,
+                "pep_msms": None,
+                "pep_mbr": None,
+                "prob_msms": None,
+                "expect_msms": None,
             }
         pep_records = list(by_seq.values())
 
@@ -3458,6 +3502,10 @@ def print_clinical_stdout(
     summary_path: Path,
     fig_base: Path | None,
     full_tsv_written: bool,
+    matrix_md_path: Path | None = None,
+    matrix_tsv_path: Path | None = None,
+    matrix_pdf_path: Path | None = None,
+    matrix_png_paths: list[Path] | None = None,
 ) -> None:
     det_txt, enr_txt = _plain_english_verdict(verdict)
     ref_tag = f" ({ref_acc}, {ref_len} aa)" if ref_acc and ref_len else ""
@@ -3513,6 +3561,14 @@ def print_clinical_stdout(
     print(f"  Summary saved    : {summary_path}")
     if fig_base is not None:
         print(f"  Figure saved     : {fig_base}.pdf / .png")
+    if matrix_md_path is not None:
+        print(f"  Matrix table     : {matrix_md_path}")
+    if matrix_tsv_path is not None:
+        print(f"  Matrix scores    : {matrix_tsv_path}")
+    if matrix_pdf_path is not None:
+        n_png = len(matrix_png_paths or [])
+        png_note = f" (+ {n_png} PNGs)" if n_png else ""
+        print(f"  Matrix figure    : {matrix_pdf_path}{png_note}")
     if full_tsv_written:
         print(f"  Full TSV archive : {summary_path.parent}")
 
@@ -3656,6 +3712,764 @@ def render_diagnostic_figure(
     fig.savefig(f"{out_base}.png", dpi=300)
     plt.close(fig)
     return True
+
+
+def _format_cell_score(metric: str, val: float | None) -> str:
+    """Format a per-sample direct MS/MS PEP or FragPipe probability compactly for matrix cells."""
+    if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+        return "MS/MS"
+    if metric == "PEP":
+        if val == 0.0:
+            return "0"
+        if val < 1e-3:
+            return re.sub(r"e([+-])0+(\d)", r"e\1\2", f"{val:.0e}")
+        if val < 0.1:
+            return f"{val:.3f}"
+        return f"{val:.2f}"
+    if metric == "Prob":
+        if val >= 0.9995:
+            return "1.00"
+        return f"{val:.3f}"
+    return f"{val:.3g}"
+
+
+def _parse_region_sort_key(coords: str, seq: str) -> tuple[int, int, str]:
+    c = str(coords or "").strip()
+    if "-" in c:
+        parts = c.split("-", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[0]), int(parts[1]), seq)
+    return (999999, 999999, seq)
+
+
+def _format_region_label(coords: str) -> str:
+    c = str(coords or "").strip()
+    if "-" in c:
+        parts = c.split("-", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            return f"aa {int(parts[0])}–{int(parts[1])}"
+    return c if c else "-"
+
+
+def _build_per_sample_peptide_matrix_data(
+    datasets: list[dict[str, Any]],
+    target_gene: str,
+) -> list[dict[str, Any]]:
+    """Build aligned per-sample × peptide evidence matrices grouped by experiment."""
+    exp_rank = {"IP1": 0, "IP2": 1, "IP3": 2}
+    eng_rank = {"MaxQuant_MBR": 0, "FragPipe_MBR": 1, "FragPipe_noMBR": 2}
+    liver_cohort_order = [COHORT_GALD, COHORT_NORMAL, COHORT_SPOUSE]
+    lb_cohort_order = [COHORT_GALD_LB, COHORT_NORMAL_LB, COHORT_SPOUSE_LB]
+    cohort_short = {
+        COHORT_GALD: "GALD",
+        COHORT_NORMAL: "Unaff.",
+        COHORT_SPOUSE: "Spouses",
+        COHORT_GALD_LB: "GALD neg.",
+        COHORT_NORMAL_LB: "Unaff. neg.",
+        COHORT_SPOUSE_LB: "Spouses neg.",
+    }
+    cohort_full = {
+        COHORT_GALD: "GALD mothers",
+        COHORT_NORMAL: "Unaffected mothers",
+        COHORT_SPOUSE: "GALD spouses",
+        COHORT_GALD_LB: "GALD negative controls",
+        COHORT_NORMAL_LB: "Unaffected negative controls",
+        COHORT_SPOUSE_LB: "Spouse negative controls",
+    }
+
+    by_exp: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ds in datasets:
+        by_exp[ds["experiment"]].append(ds)
+
+    pages: list[dict[str, Any]] = []
+    sorted_exps = sorted(by_exp.keys(), key=lambda e: (exp_rank.get(e, 99), e))
+    for exp in sorted_exps:
+        exp_ds = sorted(by_exp[exp], key=lambda d: (eng_rank.get(d["engine"], 99), d["engine"]))
+
+        # Union of non-excluded samples across all engines in this experiment
+        sample_meta: dict[str, dict[str, Any]] = {}
+        for ds in exp_ds:
+            for s, st in ds["per_sample_state"].items():
+                if st.get("excluded"):
+                    continue
+                if s not in sample_meta:
+                    sample_meta[s] = {
+                        "sample": s,
+                        "sample_num": st.get("sample_num") if st.get("sample_num") is not None else extract_sample_num(s),
+                        "cohort": st["cohort"],
+                        "is_lb": bool(st.get("is_lb")),
+                    }
+
+        def _sort_cohort(cohs: list[str]) -> list[str]:
+            out_s: list[str] = []
+            for coh in cohs:
+                members = [m for m in sample_meta.values() if m["cohort"] == coh]
+                members.sort(key=lambda m: (m["sample_num"] if m["sample_num"] is not None else 9999, m["sample"]))
+                out_s.extend(m["sample"] for m in members)
+            return out_s
+
+        liver_samples = _sort_cohort(liver_cohort_order)
+        lb_samples = _sort_cohort(lb_cohort_order)
+
+        # Include negative-control columns only when at least one engine has a signal there
+        any_lb_hit = False
+        if lb_samples:
+            for ds in exp_ds:
+                state = ds["per_sample_state"]
+                for s in lb_samples:
+                    st = state.get(s)
+                    if st and (st.get("prot_lfq_pos") or st.get("prot_raw_pos")):
+                        any_lb_hit = True
+                        break
+                if any_lb_hit:
+                    break
+                for pr in ds["pep_records"]:
+                    if not _is_canonical_clean_pep(pr):
+                        continue
+                    if any(pr["sample_hits"].get(s) is not None for s in lb_samples):
+                        any_lb_hit = True
+                        break
+                if any_lb_hit:
+                    break
+
+        if lb_samples and not any_lb_hit:
+            samples = liver_samples
+            neg_ctrl_note = f"{exp} matched negative controls: 0/{len(lb_samples)} detected across all engines"
+        elif lb_samples:
+            samples = liver_samples + lb_samples
+            neg_ctrl_note = ""
+        else:
+            samples = liver_samples
+            neg_ctrl_note = ""
+
+        # Build contiguous cohort group spans aligned with sample columns
+        cohort_groups: list[dict[str, Any]] = []
+        active_order = liver_cohort_order + (lb_cohort_order if (lb_samples and any_lb_hit) else [])
+        idx_pos = 0
+        for coh in active_order:
+            idxs = [i for i, s in enumerate(samples) if sample_meta[s]["cohort"] == coh]
+            if idxs:
+                cohort_groups.append({
+                    "cohort": coh,
+                    "short": cohort_short.get(coh, coh),
+                    "full": cohort_full.get(coh, coh),
+                    "start": idx_pos,
+                    "end": idx_pos + len(idxs),
+                    "indices": idxs,
+                    "n": len(idxs),
+                })
+                idx_pos += len(idxs)
+
+        sample_labels = [
+            f"S{sample_meta[s]['sample_num']}" if sample_meta[s]["sample_num"] is not None else s
+            for s in samples
+        ]
+
+        blocks: list[dict[str, Any]] = []
+        page_excluded_peps: set[str] = set()
+        for ds in exp_ds:
+            eng = ds["engine"]
+            metric = "PEP" if "MaxQuant" in eng else "Prob"
+            state = ds["per_sample_state"]
+            pg_list = ds["pg_rows"]
+            clean_pg = [
+                r for r in pg_list
+                if not r.get("Contaminant_Flag") and not r.get("Reverse_Flag") and not r.get("SiteOnly_Flag")
+            ]
+            use_pg = clean_pg or pg_list
+            not_in_prot_table = len(pg_list) == 0
+            if not use_pg:
+                prot_cert = "Not in protein table"
+            elif "MaxQuant" in eng:
+                qvals = [r["Q_Value"] for r in use_pg if r.get("Q_Value") is not None]
+                scores = [r["Score_or_Prob"] for r in use_pg if r.get("Score_or_Prob") is not None]
+                if qvals:
+                    prot_cert = f"Q = {_fmt(min(qvals), 4)}"
+                elif scores:
+                    prot_cert = f"Score = {_fmt(max(scores), 1)}"
+                else:
+                    prot_cert = "-"
+            else:
+                probs = [r["Score_or_Prob"] for r in use_pg if r.get("Score_or_Prob") is not None]
+                prot_cert = f"Prob = {_fmt(max(probs), 4)}" if probs else "-"
+
+            protein_cells: list[dict[str, Any]] = []
+            for s in samples:
+                st = state.get(s)
+                if st and st.get("prot_lfq_pos"):
+                    protein_cells.append({
+                        "status": "detected",
+                        "text": "Yes",
+                        "tsv_text": "Yes",
+                        "log2_lfq": st.get("prot_log2_lfq"),
+                        "log2_raw": st.get("prot_log2_raw"),
+                    })
+                elif st and st.get("prot_raw_pos"):
+                    protein_cells.append({
+                        "status": "dropped_lfq",
+                        "text": "No*",
+                        "tsv_text": "No (Raw>0, LFQ=0)",
+                        "log2_lfq": st.get("prot_log2_lfq"),
+                        "log2_raw": st.get("prot_log2_raw"),
+                    })
+                else:
+                    protein_cells.append({
+                        "status": "absent",
+                        "text": "No",
+                        "tsv_text": "No",
+                        "log2_lfq": st.get("prot_log2_lfq") if st else None,
+                        "log2_raw": st.get("prot_log2_raw") if st else None,
+                    })
+            prot_tally = [
+                (sum(1 for i in grp["indices"] if protein_cells[i]["status"] == "detected"), grp["n"])
+                for grp in cohort_groups
+            ]
+
+            # Deduplicate clean canonical peptides by sequence, keeping richest record
+            dedup_peps: dict[str, dict[str, Any]] = {}
+            block_excluded: set[str] = set()
+            for pr in ds["pep_records"]:
+                seq = pr.get("Peptide_Sequence", "")
+                if not _is_canonical_clean_pep(pr):
+                    if seq:
+                        block_excluded.add(seq)
+                        page_excluded_peps.add(seq)
+                    continue
+                if not seq:
+                    continue
+                prev = dedup_peps.get(seq)
+                cand_rank = (len(pr["sample_hits"]), int(pr.get("Score_or_Prob") is not None or pr.get("PEP_or_Expect") is not None))
+                prev_rank = (
+                    (len(prev["sample_hits"]), int(prev.get("Score_or_Prob") is not None or prev.get("PEP_or_Expect") is not None))
+                    if prev is not None else (-1, -1)
+                )
+                if cand_rank > prev_rank:
+                    dedup_peps[seq] = pr
+
+            ordered_peps = sorted(
+                dedup_peps.values(),
+                key=lambda pr: _parse_region_sort_key(pr.get("Coords_Ref", ""), pr["Peptide_Sequence"]),
+            )
+            pep_matrix_rows: list[dict[str, Any]] = []
+            for pr in ordered_peps:
+                seq = pr["Peptide_Sequence"]
+                coords_raw = str(pr.get("Coords_Ref") or "-")
+                region_label = _format_region_label(coords_raw)
+                run_best = pr.get("PEP_or_Expect") if metric == "PEP" else pr.get("Score_or_Prob")
+                hits = pr["sample_hits"]
+                cells: list[dict[str, Any]] = []
+                for s in samples:
+                    hit = hits.get(s)
+                    if hit is None:
+                        cells.append({
+                            "mode": "absent",
+                            "metric": metric,
+                            "score": None,
+                            "expect": None,
+                            "mbr_evidence_pep": None,
+                            "run_best": run_best,
+                            "text": "",
+                        })
+                    elif hit.get("msms"):
+                        sc = hit.get("pep_msms") if metric == "PEP" else hit.get("prob_msms")
+                        ex = None if metric == "PEP" else hit.get("expect_msms")
+                        cells.append({
+                            "mode": "msms",
+                            "metric": metric,
+                            "score": sc,
+                            "expect": ex,
+                            "mbr_evidence_pep": None,
+                            "run_best": run_best,
+                            "text": _format_cell_score(metric, sc),
+                        })
+                    elif hit.get("mbr"):
+                        cells.append({
+                            "mode": "mbr",
+                            "metric": metric,
+                            "score": None,
+                            "expect": None,
+                            "mbr_evidence_pep": hit.get("pep_mbr"),
+                            "run_best": run_best,
+                            "text": "MBR",
+                        })
+                    else:
+                        cells.append({
+                            "mode": "int_only",
+                            "metric": metric,
+                            "score": None,
+                            "expect": None,
+                            "mbr_evidence_pep": None,
+                            "run_best": run_best,
+                            "text": "Int+",
+                        })
+                tally = [
+                    (sum(1 for i in grp["indices"] if cells[i]["mode"] != "absent"), grp["n"])
+                    for grp in cohort_groups
+                ]
+                pep_matrix_rows.append({
+                    "sequence": seq,
+                    "coords_raw": coords_raw,
+                    "region_label": region_label,
+                    "label": f"{seq} ({region_label})" if region_label != "-" else seq,
+                    "run_best": run_best,
+                    "cells": cells,
+                    "tally": tally,
+                })
+
+            prot_row_label = (
+                f"{target_gene} protein (not in protein table)"
+                if not_in_prot_table
+                else f"{target_gene} protein (LFQ)"
+            )
+            blocks.append({
+                "experiment": exp,
+                "engine": eng,
+                "engine_label": _engine_display_name(eng),
+                "metric": metric,
+                "not_in_prot_table": not_in_prot_table,
+                "protein_certainty": prot_cert,
+                "protein_row_label": prot_row_label,
+                "protein_cells": protein_cells,
+                "protein_tally": prot_tally,
+                "peptides": pep_matrix_rows,
+                "excluded_peps": sorted(block_excluded),
+            })
+
+        pages.append({
+            "experiment": exp,
+            "samples": samples,
+            "sample_labels": sample_labels,
+            "sample_cohorts": [sample_meta[s]["cohort"] for s in samples],
+            "cohort_groups": cohort_groups,
+            "blocks": blocks,
+            "neg_ctrl_note": neg_ctrl_note,
+            "excluded_peps": sorted(page_excluded_peps),
+        })
+
+    return pages
+
+
+def write_per_sample_peptide_tables(
+    out_dir: Path,
+    target_gene: str,
+    ref_acc: str,
+    ref_len: int,
+    matrix_pages: list[dict[str, Any]],
+) -> tuple[Path, Path]:
+    """Write tidy per-sample peptide score TSV and wide Markdown mirror of the matrix figure."""
+    tsv_path = out_dir / f"{target_gene}_Per_Sample_Peptide_Scores.tsv"
+    md_path = out_dir / f"{target_gene}_Per_Sample_Peptide_Matrix.md"
+
+    fieldnames = [
+        "Experiment", "Engine", "Sample", "Cohort",
+        "Protein_LFQ_Detected", "Protein_Log2_LFQ", "Protein_Log2_Raw",
+        "Peptide_Sequence", "Region_AA", "Detection_Mode", "Score_Metric",
+        "Sample_MSMS_Score", "Sample_MSMS_Expect", "Run_Best_Score", "MBR_Evidence_PEP",
+    ]
+    mode_label = {
+        "msms": "Direct MS/MS",
+        "mbr": "MBR",
+        "int_only": "Intensity only",
+        "absent": "Not detected",
+    }
+
+    tsv_rows: list[dict[str, Any]] = []
+    for page in matrix_pages:
+        exp = page["experiment"]
+        samples = page["samples"]
+        cohorts = page["sample_cohorts"]
+        for block in page["blocks"]:
+            eng_lbl = block["engine_label"]
+            metric = block["metric"]
+            p_cells = block["protein_cells"]
+            peps = block["peptides"]
+            for idx, s in enumerate(samples):
+                p_cell = p_cells[idx]
+                coh = cohorts[idx]
+                base = {
+                    "Experiment": exp,
+                    "Engine": eng_lbl,
+                    "Sample": s,
+                    "Cohort": coh,
+                    "Protein_LFQ_Detected": p_cell["tsv_text"],
+                    "Protein_Log2_LFQ": "" if p_cell["log2_lfq"] is None else p_cell["log2_lfq"],
+                    "Protein_Log2_Raw": "" if p_cell["log2_raw"] is None else p_cell["log2_raw"],
+                    "Score_Metric": metric,
+                }
+                emitted = False
+                for prow in peps:
+                    cell = prow["cells"][idx]
+                    if cell["mode"] == "absent":
+                        continue
+                    emitted = True
+                    tsv_rows.append({
+                        **base,
+                        "Peptide_Sequence": prow["sequence"],
+                        "Region_AA": prow["coords_raw"],
+                        "Detection_Mode": mode_label.get(cell["mode"], cell["mode"]),
+                        "Sample_MSMS_Score": "" if cell["score"] is None else cell["score"],
+                        "Sample_MSMS_Expect": "" if cell["expect"] is None else cell["expect"],
+                        "Run_Best_Score": "" if cell["run_best"] is None else cell["run_best"],
+                        "MBR_Evidence_PEP": "" if cell["mbr_evidence_pep"] is None else cell["mbr_evidence_pep"],
+                    })
+                if not emitted and p_cell["status"] != "absent":
+                    tsv_rows.append({
+                        **base,
+                        "Peptide_Sequence": "-",
+                        "Region_AA": "-",
+                        "Detection_Mode": "Not detected",
+                        "Sample_MSMS_Score": "",
+                        "Sample_MSMS_Expect": "",
+                        "Run_Best_Score": "",
+                        "MBR_Evidence_PEP": "",
+                    })
+
+    with open(tsv_path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        for r in tsv_rows:
+            writer.writerow(r)
+
+    # Wide Markdown mirror
+    ref_tag = f" ({ref_acc}, {ref_len} aa)" if ref_acc and ref_len else ""
+    lines = [
+        f"# {target_gene} — Per-Sample Peptide Detection & Certainty Matrix{ref_tag}",
+        "",
+        "- **Protein row:** `Yes` = protein LFQ > 0; `No*` = raw signal > 0 but dropped to LFQ = 0; `No` = not detected at protein level.",
+        "- **Peptide cells:** MaxQuant shows per-sample direct MS/MS `PEP` (error probability, lower is better); FragPipe shows per-sample direct MS/MS `Prob` (0–1 confidence, higher is better); `MBR` = Match-Between-Runs transfer without direct MS/MS; `Int+` = intensity only; `·` = not detected.",
+        "- **Exclusions:** `sample_14` and paired IP3 negative control `sample_56` are excluded from all tables.",
+        "",
+    ]
+    coh_header_short = {
+        COHORT_GALD: "GALD",
+        COHORT_NORMAL: "Unaff.",
+        COHORT_SPOUSE: "Spouse",
+        COHORT_GALD_LB: "GALD neg.",
+        COHORT_NORMAL_LB: "Unaff. neg.",
+        COHORT_SPOUSE_LB: "Spouse neg.",
+    }
+    for page in matrix_pages:
+        exp = page["experiment"]
+        lines.append(f"## {exp}")
+        lines.append("")
+        if page["neg_ctrl_note"]:
+            lines.append(f"*{page['neg_ctrl_note']}.*")
+            lines.append("")
+        col_headers = ["Feature"] + [
+            f"{coh_header_short.get(coh, coh)} {sl}"
+            for coh, sl in zip(page["sample_cohorts"], page["sample_labels"])
+        ] + [f"{grp['short']} hits" for grp in page["cohort_groups"]]
+        sep = ["---"] * len(col_headers)
+
+        for block in page["blocks"]:
+            score_note = "PEP, lower = better" if block["metric"] == "PEP" else "Prob, higher = better"
+            lines.append(f"### {exp} — {block['engine_label']} (Protein: {block['protein_certainty']}; {score_note})")
+            lines.append("")
+            lines.append("| " + " | ".join(col_headers) + " |")
+            lines.append("| " + " | ".join(sep) + " |")
+            prot_vals = [c["text"] for c in block["protein_cells"]]
+            prot_tallies = [f"{h}/{n}" for h, n in block["protein_tally"]]
+            lines.append(f"| **{block['protein_row_label']}** | " + " | ".join(prot_vals + prot_tallies) + " |")
+            if block["peptides"]:
+                for prow in block["peptides"]:
+                    row_vals = [c["text"] if c["text"] else "·" for c in prow["cells"]]
+                    row_tallies = [f"{h}/{n}" for h, n in prow["tally"]]
+                    r_lbl = f"`{prow['sequence']}` ({prow['region_label']})" if prow["region_label"] != "-" else f"`{prow['sequence']}`"
+                    lines.append(f"| {r_lbl} | " + " | ".join(row_vals + row_tallies) + " |")
+            else:
+                empty_vals = ["·"] * len(page["samples"])
+                empty_tallies = [f"0/{grp['n']}" for grp in page["cohort_groups"]]
+                lines.append("| *(no clean canonical peptides mapped)* | " + " | ".join(empty_vals + empty_tallies) + " |")
+            lines.append("")
+            if block["excluded_peps"]:
+                lines.append(f"*Excluded/unmapped peptide(s): {', '.join(block['excluded_peps'])}.*")
+                lines.append("")
+
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+    return tsv_path, md_path
+
+
+def render_per_sample_peptide_matrix_figure(
+    out_dir: Path,
+    target_gene: str,
+    ref_acc: str,
+    ref_len: int,
+    matrix_pages: list[dict[str, Any]],
+) -> tuple[Path | None, list[Path]]:
+    """Render landscape multi-page PDF + per-experiment 300-DPI PNG per-sample peptide matrices."""
+    if not HAS_MATPLOTLIB or PdfPages is None or Rectangle is None or not matrix_pages:
+        return None, []
+
+    cohort_banner_colors = {
+        COHORT_GALD: "#C0392B",
+        COHORT_NORMAL: "#2E86AB",
+        COHORT_SPOUSE: "#2E8B57",
+        COHORT_GALD_LB: "#E67E22",
+        COHORT_NORMAL_LB: "#7F8C8D",
+        COHORT_SPOUSE_LB: "#7F8C8D",
+    }
+
+    pdf_path = out_dir / f"{target_gene}_Per_Sample_Peptide_Matrix.pdf"
+    png_paths: list[Path] = []
+    ref_tag = f" ({ref_acc}, {ref_len} aa)" if ref_acc and ref_len else ""
+
+    with PdfPages(str(pdf_path)) as pdf:
+        for page in matrix_pages:
+            samples = page["samples"]
+            blocks = page["blocks"]
+            if not samples or not blocks:
+                continue
+
+            exp = page["experiment"]
+            n_samples = len(samples)
+            cohort_groups = page["cohort_groups"]
+            cell_w = 0.40 if n_samples <= 30 else 0.36
+            left_in = 3.65
+            right_in = 1.95 if len(cohort_groups) <= 3 else 3.10
+            row_h = 0.34
+            prot_h_u = 1.24  # ~0.42 in protein status row
+            engine_gap_in = 0.58
+            top_in = 1.32
+            bottom_in = 1.25
+
+            block_units = [max(1, len(b["peptides"])) + 1.35 for b in blocks]
+            body_h = sum(u * row_h for u in block_units) + max(0, len(blocks) - 1) * engine_gap_in
+            fig_w = left_in + n_samples * cell_w + right_in
+            fig_h = top_in + body_h + bottom_in
+
+            fig = plt.figure(figsize=(fig_w, fig_h), dpi=150)
+            fig.suptitle(
+                f"{exp}: {target_gene}{ref_tag} — Per-Sample Peptide Scores & Protein Detection",
+                fontsize=12.5, fontweight="bold", y=1.0 - (0.28 / fig_h), color="#111827",
+            )
+
+            mean_block_h = max(0.1, sum(u * row_h for u in block_units) / len(blocks))
+            gs = gridspec.GridSpec(
+                len(blocks), 1,
+                height_ratios=block_units,
+                hspace=engine_gap_in / mean_block_h,
+            )
+            fig.subplots_adjust(
+                left=left_in / fig_w,
+                right=1.0 - (right_in / fig_w),
+                top=1.0 - (top_in / fig_h),
+                bottom=bottom_in / fig_h,
+            )
+
+            for b_idx, block in enumerate(blocks):
+                ax = fig.add_subplot(gs[b_idx, 0])
+                peps = block["peptides"]
+                n_peps_draw = max(1, len(peps))
+                y_total = prot_h_u + n_peps_draw
+                metric = block["metric"]
+
+                ax.set_xlim(0, n_samples)
+                ax.set_ylim(y_total, 0)
+                ax.set_xticks([])
+                for spine_name in ("top", "right", "bottom", "left"):
+                    ax.spines[spine_name].set_visible(False)
+
+                # Engine block title above each grid
+                score_desc = (
+                    "per-sample MS/MS PEP (lower = better)"
+                    if metric == "PEP"
+                    else "per-sample MS/MS Prob (0–1, higher = better)"
+                )
+                title_y = -1.16 if b_idx == 0 else -0.20
+                ax.text(
+                    0.0, title_y,
+                    f"{block['engine_label']} — {score_desc}  |  Protein: {block['protein_certainty']}",
+                    ha="left", va="bottom", fontsize=8.8, fontweight="bold",
+                    color="#111827", clip_on=False,
+                )
+
+                # Cohort banner & top sample labels on top engine block
+                if b_idx == 0:
+                    for grp in cohort_groups:
+                        c_color = cohort_banner_colors.get(grp["cohort"], "#6b7280")
+                        span_w = grp["end"] - grp["start"]
+                        ax.add_patch(Rectangle(
+                            (grp["start"], -0.96), span_w, 0.54,
+                            facecolor=c_color, edgecolor="white", linewidth=1.0,
+                            clip_on=False, zorder=3,
+                        ))
+                        b_label = f"{grp['full']} (n={grp['n']})" if span_w >= 8 else f"{grp['short']} (n={grp['n']})"
+                        ax.text(
+                            grp["start"] + span_w / 2.0, -0.69, b_label,
+                            ha="center", va="center", fontsize=7.0, fontweight="bold",
+                            color="white", clip_on=False, zorder=4,
+                        )
+                    for s_idx, s_lbl in enumerate(page["sample_labels"]):
+                        ax.text(
+                            s_idx + 0.5, -0.18, s_lbl,
+                            ha="center", va="center", fontsize=6.0, fontweight="bold",
+                            color="#374151", clip_on=False,
+                        )
+                    tally_hdr = " | ".join(grp["short"] for grp in cohort_groups)
+                    ax.text(
+                        n_samples + 0.25, -0.18, tally_hdr,
+                        ha="left", va="center", fontsize=6.4, fontweight="bold",
+                        color="#374151", clip_on=False,
+                    )
+
+                # Bottom sample labels on lowest engine block
+                if b_idx == len(blocks) - 1:
+                    for s_idx, s_lbl in enumerate(page["sample_labels"]):
+                        ax.text(
+                            s_idx + 0.5, y_total + 0.24, s_lbl,
+                            ha="center", va="center", fontsize=6.0, fontweight="bold",
+                            color="#374151", clip_on=False,
+                        )
+
+                # Protein detection status row (top row, taller)
+                for s_idx, p_cell in enumerate(block["protein_cells"]):
+                    status = p_cell["status"]
+                    if status == "detected":
+                        fc, tc, fw = "#15803d", "#ffffff", "bold"
+                    elif status == "dropped_lfq":
+                        fc, tc, fw = "#fecaca", "#991b1b", "bold"
+                    else:
+                        fc, tc, fw = "#f3f4f6", "#6b7280", "normal"
+                    ax.add_patch(Rectangle(
+                        (s_idx, 0.0), 1.0, prot_h_u,
+                        facecolor=fc, edgecolor="#e5e7eb", linewidth=0.6, zorder=1,
+                    ))
+                    ax.text(
+                        s_idx + 0.5, prot_h_u / 2.0, p_cell["text"],
+                        ha="center", va="center", fontsize=6.5, fontweight=fw,
+                        color=tc, zorder=2,
+                    )
+
+                # Protein row right-margin tally
+                prot_tally_txt = " | ".join(f"{h}/{n}" for h, n in block["protein_tally"])
+                ax.text(
+                    n_samples + 0.25, prot_h_u / 2.0, prot_tally_txt,
+                    ha="left", va="center", fontsize=6.6, fontweight="bold",
+                    color="#111827", clip_on=False,
+                )
+
+                # Peptide rows
+                y_positions = [prot_h_u / 2.0]
+                y_labels = [block["protein_row_label"]]
+                if peps:
+                    for r_idx, prow in enumerate(peps):
+                        y0 = prot_h_u + r_idx
+                        y_positions.append(y0 + 0.5)
+                        y_labels.append(prow["label"])
+                        for s_idx, cell in enumerate(prow["cells"]):
+                            mode = cell["mode"]
+                            sc = cell["score"]
+                            txt = cell["text"]
+                            if mode == "msms":
+                                if sc is None:
+                                    fc, tc, fw = "#3b82f6", "#ffffff", "normal"
+                                elif (metric == "PEP" and sc < 0.001) or (metric == "Prob" and sc >= 0.99):
+                                    fc, tc, fw = "#1d4ed8", "#ffffff", "bold"
+                                elif (metric == "PEP" and sc < 0.01) or (metric == "Prob" and sc >= 0.95):
+                                    fc, tc, fw = "#3b82f6", "#ffffff", "normal"
+                                else:
+                                    fc, tc, fw = "#bfdbfe", "#1e3a8a", "normal"
+                            elif mode == "mbr":
+                                fc, tc, fw = "#fde68a", "#92400e", "bold"
+                            elif mode == "int_only":
+                                fc, tc, fw = "#e2e8f0", "#475569", "normal"
+                            else:
+                                fc, tc, fw = "#ffffff", "#9ca3af", "normal"
+                            ax.add_patch(Rectangle(
+                                (s_idx, y0), 1.0, 1.0,
+                                facecolor=fc, edgecolor="#e5e7eb", linewidth=0.6, zorder=1,
+                            ))
+                            if txt:
+                                fsize = 5.1 if len(txt) >= 5 else (5.6 if n_samples > 30 else 6.1)
+                                ax.text(
+                                    s_idx + 0.5, y0 + 0.5, txt,
+                                    ha="center", va="center", fontsize=fsize, fontweight=fw,
+                                    color=tc, zorder=2,
+                                )
+                        pep_tally_txt = " | ".join(f"{h}/{n}" for h, n in prow["tally"])
+                        ax.text(
+                            n_samples + 0.25, y0 + 0.5, pep_tally_txt,
+                            ha="left", va="center", fontsize=6.4, color="#374151", clip_on=False,
+                        )
+                else:
+                    y_positions.append(prot_h_u + 0.5)
+                    y_labels.append("(no clean canonical peptides mapped)")
+                    ax.add_patch(Rectangle(
+                        (0.0, prot_h_u), float(n_samples), 1.0,
+                        facecolor="#f9fafb", edgecolor="#e5e7eb", linewidth=0.6, zorder=1,
+                    ))
+                    ax.text(
+                        n_samples / 2.0, prot_h_u + 0.5, "No clean canonical peptides mapped",
+                        ha="center", va="center", fontsize=7.0, style="italic", color="#6b7280", zorder=2,
+                    )
+                    empty_tally_txt = " | ".join(f"0/{grp['n']}" for grp in cohort_groups)
+                    ax.text(
+                        n_samples + 0.25, prot_h_u + 0.5, empty_tally_txt,
+                        ha="left", va="center", fontsize=6.4, color="#6b7280", clip_on=False,
+                    )
+
+                # Horizontal divider under protein row, vertical cohort dividers, outer frame
+                ax.axhline(prot_h_u, color="#111827", linewidth=1.6, zorder=4)
+                for grp in cohort_groups[1:]:
+                    ax.axvline(grp["start"], color="#111827", linewidth=1.4, zorder=4)
+                ax.add_patch(Rectangle(
+                    (0.0, 0.0), float(n_samples), y_total,
+                    fill=False, edgecolor="#111827", linewidth=1.0, zorder=5,
+                ))
+
+                ax.set_yticks(y_positions)
+                ax.set_yticklabels(y_labels, fontsize=6.8)
+                tick_lbls = ax.get_yticklabels()
+                if tick_lbls:
+                    tick_lbls[0].set_fontweight("bold")
+                    tick_lbls[0].set_fontsize(7.2)
+                    if not peps and len(tick_lbls) > 1:
+                        tick_lbls[1].set_style("italic")
+                        tick_lbls[1].set_color("#6b7280")
+                ax.tick_params(axis="y", length=0, pad=6)
+
+            # Bottom 2-row plain-English legend
+            prot_handles = [
+                Patch(facecolor="#15803d", edgecolor="#111827", linewidth=0.4, label="Protein Yes (LFQ > 0)"),
+                Patch(facecolor="#fecaca", edgecolor="#111827", linewidth=0.4, label="Protein No* (Raw > 0, dropped to LFQ = 0)"),
+                Patch(facecolor="#f3f4f6", edgecolor="#9ca3af", linewidth=0.4, label="Protein No (not detected)"),
+            ]
+            pep_handles = [
+                Patch(facecolor="#1d4ed8", edgecolor="#e5e7eb", linewidth=0.4, label="High conf. MS/MS (PEP < 0.001 / Prob ≥ 0.99)"),
+                Patch(facecolor="#3b82f6", edgecolor="#e5e7eb", linewidth=0.4, label="Mod. conf. MS/MS (PEP < 0.01 / Prob ≥ 0.95)"),
+                Patch(facecolor="#bfdbfe", edgecolor="#e5e7eb", linewidth=0.4, label="Lower conf. MS/MS"),
+                Patch(facecolor="#fde68a", edgecolor="#d97706", linewidth=0.4, label="MBR transfer (no direct MS/MS)"),
+                Patch(facecolor="#e2e8f0", edgecolor="#94a3b8", linewidth=0.4, label="Intensity only"),
+            ]
+            fig.legend(
+                handles=prot_handles, loc="center",
+                bbox_to_anchor=(0.5, 0.78 / fig_h), ncol=3, fontsize=7.0, frameon=False,
+            )
+            fig.legend(
+                handles=pep_handles, loc="center",
+                bbox_to_anchor=(0.5, 0.49 / fig_h), ncol=5, fontsize=6.6, frameon=False,
+            )
+
+            note_parts = [
+                "Excludes sample_14 / sample_56.",
+                "MaxQuant PEP = error chance (lower is better); FragPipe Prob = confidence 0–1 (higher is better).",
+            ]
+            if page["neg_ctrl_note"]:
+                note_parts.append(page["neg_ctrl_note"] + ".")
+            if page["excluded_peps"]:
+                note_parts.append("Excluded/unmapped peptide(s): " + ", ".join(page["excluded_peps"]) + ".")
+            fig.text(
+                0.5, 0.14 / fig_h, "  ".join(note_parts),
+                ha="center", va="bottom", fontsize=6.5, color="#4b5563", style="italic",
+            )
+
+            pdf.savefig(fig)
+            png_path = out_dir / f"{target_gene}_Per_Sample_Peptide_Matrix_{exp}.png"
+            fig.savefig(str(png_path), dpi=300)
+            png_paths.append(png_path)
+            plt.close(fig)
+
+    return pdf_path, png_paths
 
 
 # =============================================================================
@@ -3862,17 +4676,32 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
             datasets, pg_rows, cov_rows, pep_rows, ev_rows, fisher_rows, excluded_hits, scorecard, verdict,
         )
 
-    # Compact 2-panel clinician-ready figure
+    # Per-sample × peptide evidence matrix (tables always; landscape PDF + PNGs unless --no-plots)
+    matrix_pages = _build_per_sample_peptide_matrix_data(datasets, target_gene)
+    matrix_tsv_path, matrix_md_path = write_per_sample_peptide_tables(
+        out_dir, target_gene, ref_acc, len(ref_seq), matrix_pages
+    )
+
+    # Compact 2-panel clinician-ready figure & per-sample peptide matrix figure
     fig_base = out_dir / f"{target_gene}_Peptide_Evidence"
     made_fig = False
+    matrix_pdf_path: Path | None = None
+    matrix_png_paths: list[Path] = []
     if not args.no_plots:
         made_fig = render_diagnostic_figure(
             fig_base, target_gene, ref_acc, ref_seq, tryptic_peps, datasets, cov_rows, pep_rows
+        )
+        matrix_pdf_path, matrix_png_paths = render_per_sample_peptide_matrix_figure(
+            out_dir, target_gene, ref_acc, len(ref_seq), matrix_pages
         )
 
     print_clinical_stdout(
         target_gene, ref_acc, len(ref_seq), tables, verdict,
         summary_path, fig_base if made_fig else None, full_tsv,
+        matrix_md_path=matrix_md_path,
+        matrix_tsv_path=matrix_tsv_path,
+        matrix_pdf_path=matrix_pdf_path,
+        matrix_png_paths=matrix_png_paths,
     )
     if not args.no_plots and not made_fig:
         print("  Figure skipped   : matplotlib unavailable")

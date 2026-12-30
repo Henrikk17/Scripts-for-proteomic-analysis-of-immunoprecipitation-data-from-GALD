@@ -1032,12 +1032,18 @@ def _find_mq_txt_dir(req_id: str, mq_base: str) -> Path | None:
     padded = f"R{int(str(req_id).lstrip('R')):04d}"
     unpadded = f"R{int(str(req_id).lstrip('R'))}"
     cands = list(base.glob(f"*{padded}*")) + list(base.glob(f"*{unpadded}*"))
+    found_dirs: set[Path] = set()
     for cand in cands:
         if cand.is_dir():
-            matches = sorted(cand.rglob("proteinGroups.txt"))
-            if matches:
-                return matches[0].parent
-    return None
+            for match in cand.rglob("proteinGroups.txt"):
+                found_dirs.add(match.parent.resolve())
+    if not found_dirs:
+        return None
+    ranked = sorted(
+        found_dirs,
+        key=lambda d: (-(int((d / "evidence.txt").exists()) + int((d / "msms.txt").exists())), str(d)),
+    )
+    return ranked[0]
 
 
 def _find_fp_dir(base_candidates: list[str], subdirs: list[str]) -> Path | None:
@@ -1413,7 +1419,11 @@ def parse_raw_maxquant(
     unmapped_ms_rows = 0
 
     ev_loaded = False
-    if not skip_psm_scan:
+    msms_loaded = False
+    score_source_note = ""
+    if skip_psm_scan:
+        score_source_note = "--skip-psm-scan enabled"
+    else:
         ev_file = txt_dir / "evidence.txt"
         ev_loaded = ev_file.exists()
         if ev_loaded:
@@ -1469,7 +1479,8 @@ def parse_raw_maxquant(
                 evidence_summary.append(_summarize_mq_evidence(experiment, engine, p_clean, rows, annot_map=annot_map))
 
         msms_file = txt_dir / "msms.txt"
-        if msms_file.exists():
+        msms_loaded = msms_file.exists()
+        if msms_loaded:
             ms_hdrs, ms_rows = stream_filter_tsv(
                 msms_file,
                 search_tokens,
@@ -1510,6 +1521,20 @@ def parse_raw_maxquant(
                     unmapped_ms_rows += 1
             for p_clean, rows in sorted(ms_by_pep.items()):
                 evidence_summary.append(_summarize_mq_msms(experiment, engine, p_clean, rows, annot_map=annot_map))
+
+        if not ev_loaded and not msms_loaded:
+            print(
+                f"[WARN] {experiment} MaxQuant: neither evidence.txt nor msms.txt found in {txt_dir}; "
+                f"per-sample MS/MS PEP scores are unavailable (direct MS/MS cells will display 'MS/MS'; "
+                f"only run-wide best PEP exists in peptides.txt)."
+            )
+            score_source_note = f"evidence.txt and msms.txt missing in {txt_dir.name}"
+        elif not ev_loaded:
+            print(
+                f"[WARN] {experiment} MaxQuant: evidence.txt not found in {txt_dir}; "
+                f"per-sample PEPs rely on msms.txt only."
+            )
+            score_source_note = f"evidence.txt missing in {txt_dir.name}"
 
         if unmapped_ev_rows:
             print(
@@ -1584,6 +1609,7 @@ def parse_raw_maxquant(
         "peer_pep_peps": peer_pep_peps,
         "score_kind": "Andromeda_Score",
         "err_kind": "PEP",
+        "score_source_note": score_source_note,
     }
 
 
@@ -2039,13 +2065,22 @@ def parse_raw_fragpipe(
     unmapped_psm_rows = 0
 
     def _extract_psm_prob(r: dict[str, str]) -> float | None:
-        for pcol in ("Probability", "PeptideProphet Probability", "Max Probability"):
+        for pcol in (
+            "Probability",
+            "PeptideProphet Probability",
+            "Max Probability",
+            "Percolator Probability",
+            "Peptide Probability",
+        ):
             val = _to_float(r.get(pcol))
             if val is not None:
                 return val
         return None
 
-    if not skip_psm_scan:
+    score_source_note = ""
+    if skip_psm_scan:
+        score_source_note = "--skip-psm-scan enabled"
+    else:
         ion_file = fp_dir / "combined_ion.tsv"
         if ion_file.exists():
             ion_hdrs, ion_rows = stream_filter_tsv(
@@ -2112,6 +2147,12 @@ def parse_raw_fragpipe(
 
         # Per-sample psm.tsv scan
         psm_files = sorted(fp_dir.rglob("psm.tsv"))
+        if not psm_files:
+            print(
+                f"[WARN] {experiment} {_engine_display_name(engine)}: no psm.tsv files found under {fp_dir}; "
+                f"per-sample MS/MS Prob scores are unavailable (direct MS/MS cells will display 'MS/MS')."
+            )
+            score_source_note = f"no psm.tsv files found under {fp_dir.name}"
         psm_by_pep: dict[str, list[dict[str, str]]] = defaultdict(list)
         for pf in psm_files:
             p_hdrs, p_rows = stream_filter_tsv(
@@ -2263,6 +2304,7 @@ def parse_raw_fragpipe(
         "peer_pep_peps": [],
         "score_kind": "Protein_Probability",
         "err_kind": "Expectation",
+        "score_source_note": score_source_note,
     }
 
 
@@ -2502,6 +2544,7 @@ def parse_pkl_fallback(
         "peer_pep_peps": [],
         "score_kind": "Score_or_Prob",
         "err_kind": "PEP",
+        "score_source_note": "PKL cache fallback (no raw evidence/psm files)",
     }
 
 
@@ -3951,6 +3994,7 @@ def _build_per_sample_peptide_matrix_data(
                 key=lambda pr: _parse_region_sort_key(pr.get("Coords_Ref", ""), pr["Peptide_Sequence"]),
             )
             pep_matrix_rows: list[dict[str, Any]] = []
+            missing_msms_score_cells: list[tuple[str, str]] = []
             for pr in ordered_peps:
                 seq = pr["Peptide_Sequence"]
                 coords_raw = str(pr.get("Coords_Ref") or "-")
@@ -3973,6 +4017,8 @@ def _build_per_sample_peptide_matrix_data(
                     elif hit.get("msms"):
                         sc = hit.get("pep_msms") if metric == "PEP" else hit.get("prob_msms")
                         ex = None if metric == "PEP" else hit.get("expect_msms")
+                        if sc is None or (isinstance(sc, float) and (math.isnan(sc) or math.isinf(sc))):
+                            missing_msms_score_cells.append((seq, s))
                         cells.append({
                             "mode": "msms",
                             "metric": metric,
@@ -4033,6 +4079,8 @@ def _build_per_sample_peptide_matrix_data(
                 "protein_tally": prot_tally,
                 "peptides": pep_matrix_rows,
                 "excluded_peps": sorted(block_excluded),
+                "missing_msms_score_cells": missing_msms_score_cells,
+                "score_source_note": ds.get("score_source_note", ""),
             })
 
         pages.append({
@@ -4047,6 +4095,30 @@ def _build_per_sample_peptide_matrix_data(
         })
 
     return pages
+
+
+def _warn_missing_msms_scores(matrix_pages: list[dict[str, Any]]) -> None:
+    """Emit explicit diagnostic warnings whenever direct MS/MS cells lack per-sample scores."""
+    for page in matrix_pages:
+        exp = page["experiment"]
+        for block in page["blocks"]:
+            missing = block.get("missing_msms_score_cells") or []
+            if not missing:
+                continue
+            def _short_s(s_id: str) -> str:
+                n = extract_sample_num(s_id)
+                return f"S{n}" if n is not None else s_id
+            examples = ", ".join(f"{seq}@{_short_s(s)}" for seq, s in missing[:6])
+            if len(missing) > 6:
+                examples += f", ... (+{len(missing) - 6} more)"
+            reason = (
+                block.get("score_source_note")
+                or "marked MS/MS in summary table, but no matching sample score found in evidence.txt/msms.txt or psm.tsv"
+            )
+            print(
+                f"[WARN] {exp} {block['engine_label']}: {len(missing)} direct MS/MS cell(s) lacked a "
+                f"per-sample {block['metric']} score and are shown as 'MS/MS' ({reason}; cells: {examples})."
+            )
 
 
 def write_per_sample_peptide_tables(
@@ -4183,6 +4255,17 @@ def write_per_sample_peptide_tables(
             lines.append("")
             if block["excluded_peps"]:
                 lines.append(f"*Excluded/unmapped peptide(s): {', '.join(block['excluded_peps'])}.*")
+                lines.append("")
+            missing_cells = block.get("missing_msms_score_cells") or []
+            if missing_cells:
+                reason = (
+                    block.get("score_source_note")
+                    or "marked MS/MS in summary table, but no matching sample score found in evidence.txt/msms.txt or psm.tsv"
+                )
+                lines.append(
+                    f"*Warning: {len(missing_cells)} direct MS/MS cell(s) shown as 'MS/MS' because "
+                    f"per-sample {block['metric']} was unavailable ({reason}).*"
+                )
                 lines.append("")
 
     md_path.write_text("\n".join(lines), encoding="utf-8")
@@ -4458,6 +4541,17 @@ def render_per_sample_peptide_matrix_figure(
                 note_parts.append(page["neg_ctrl_note"] + ".")
             if page["excluded_peps"]:
                 note_parts.append("Excluded/unmapped peptide(s): " + ", ".join(page["excluded_peps"]) + ".")
+            missing_reasons = []
+            for blk in blocks:
+                if blk.get("missing_msms_score_cells"):
+                    r_txt = blk.get("score_source_note") or "no matching sample score in evidence/psm tables"
+                    tag = f"{blk['engine_label']}: {r_txt}"
+                    if tag not in missing_reasons:
+                        missing_reasons.append(tag)
+            if missing_reasons:
+                note_parts.append(
+                    "'MS/MS' = direct MS/MS detected, per-sample score unavailable (" + "; ".join(missing_reasons) + ")."
+                )
             fig.text(
                 0.5, 0.14 / fig_h, "  ".join(note_parts),
                 ha="center", va="bottom", fontsize=6.5, color="#4b5563", style="italic",
@@ -4678,6 +4772,7 @@ def run_forensic_analysis(args: argparse.Namespace) -> int:
 
     # Per-sample × peptide evidence matrix (tables always; landscape PDF + PNGs unless --no-plots)
     matrix_pages = _build_per_sample_peptide_matrix_data(datasets, target_gene)
+    _warn_missing_msms_scores(matrix_pages)
     matrix_tsv_path, matrix_md_path = write_per_sample_peptide_tables(
         out_dir, target_gene, ref_acc, len(ref_seq), matrix_pages
     )
